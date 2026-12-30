@@ -2571,14 +2571,14 @@ mod tests {
             Some(text_editor::Binding::Backspace)
         );
 
-        let ctrl = Modifiers::CTRL;
+        let command = Modifiers::COMMAND;
         assert_eq!(
             key_binding(
                 press(
                     Key::Character("z".into()),
                     Key::Character("z".into()),
                     None,
-                    ctrl
+                    command
                 ),
                 "\t",
             ),
@@ -2590,7 +2590,7 @@ mod tests {
                     Key::Character("s".into()),
                     Key::Character("s".into()),
                     None,
-                    ctrl
+                    command
                 ),
                 "\t",
             ),
@@ -2602,20 +2602,20 @@ mod tests {
                     Key::Character("f".into()),
                     Key::Character("f".into()),
                     None,
-                    ctrl
+                    command
                 ),
                 "\t",
             ),
             Some(text_editor::Binding::Custom(Message::OpenSearch))
         );
-        // Ctrl+C / Ctrl+V keep native clipboard bindings.
+        // Command+C / Command+V keep native clipboard bindings.
         assert_eq!(
             key_binding(
                 press(
                     Key::Character("c".into()),
                     Key::Character("c".into()),
                     Some("\u{3}"),
-                    ctrl
+                    command
                 ),
                 "\t",
             ),
@@ -2905,10 +2905,10 @@ mod tests {
         let b_id = state.active_doc_id.clone();
         type_str(&mut state, "Cat bark");
 
-        // Ctrl+F via global key event opens search (both Ignored and Captured).
+        // Command+F via global key event opens search (both Ignored and Captured).
         assert_eq!(
             global_key_event(
-                global_key(Key::Character("f".into()), Modifiers::CTRL),
+                global_key(Key::Character("f".into()), Modifiers::COMMAND),
                 iced::event::Status::Ignored,
                 iced::window::Id::unique(),
             ),
@@ -2916,7 +2916,7 @@ mod tests {
         );
         assert_eq!(
             global_key_event(
-                global_key(Key::Character("f".into()), Modifiers::CTRL),
+                global_key(Key::Character("f".into()), Modifiers::COMMAND),
                 iced::event::Status::Captured,
                 iced::window::Id::unique(),
             ),
@@ -3511,18 +3511,18 @@ mod tests {
         assert!(state.search_open);
         assert_eq!(state.search_hits.len(), 2);
 
-        // Ctrl+, and physical Comma mapping both map to OpenSettings.
+        // Command+, and physical Comma mapping both map to OpenSettings.
         for ev in [
             comma_key_event(
                 Key::Character(",".into()),
                 key::Physical::Code(key::Code::Comma),
-                Modifiers::CTRL,
+                Modifiers::COMMAND,
             ),
             // Non-US layout (e.g. AZERTY) where physical Comma produces ';'.
             comma_key_event(
                 Key::Character(";".into()),
                 key::Physical::Code(key::Code::Comma),
-                Modifiers::CTRL,
+                Modifiers::COMMAND,
             ),
         ] {
             assert_eq!(
@@ -3547,7 +3547,7 @@ mod tests {
                 comma_key_event(
                     Key::Character(",".into()),
                     key::Physical::Code(key::Code::Comma),
-                    Modifiers::CTRL | Modifiers::ALT,
+                    Modifiers::COMMAND | Modifiers::ALT,
                 ),
                 iced::event::Status::Ignored,
                 iced::window::Id::unique(),
@@ -3555,7 +3555,7 @@ mod tests {
             None
         );
 
-        // Open settings via Ctrl+, message while Find is already open.
+        // Open settings via Command+, while Find is already open.
         let _ = update(&mut state, Message::OpenSettings);
         assert!(state.settings.open);
         assert!(state.search_open, "opening settings must not close Find");
