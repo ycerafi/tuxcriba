@@ -1,0 +1,39 @@
+name = "Sepia"
+description = "Warm aged-paper theme with soft brown ink"
+mode = "light"
+
+[colors]
+background = "#efe6d5"
+surface = "#e6dac3"
+editor_background = "#f5eddd"
+text = "#3d3327"
+muted_text = "#7d6c56"
+caret = "#9c5b2e"
+selection = "#d8c19d"
+selection_text = "#2c2319"
+accent = "#9c5b2e"
+accent_text = "#fdf8ef"
+border = "#d3c3a8"
+button = "#e3d5bc"
+button_hover = "#d9c8aa"
+danger = "#a63f36"
+warning = "#9c7624"
+status_bar = "#e6dac3"
+status_text = "#7d6c56"
+
+[typography]
+font_family = "serif"
+ui_font_family = "sans-serif"
+font_size = 19.0
+ui_font_size = 14.0
+line_height = 1.65
+paragraph_spacing = 0.0
+first_line_indent = "\t"
+text_width_chars = 76
+
+[ui]
+padding = 18.0
+corner_radius = 4.0
+show_status_bar = true
+focus_mode = false
+focus_dim = 0.5

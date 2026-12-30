@@ -1,0 +1,13 @@
+[package]
+name = "tuxcriba-theme"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Theme schema, built-in themes and user theme registry for Tuxcriba"
+
+[dependencies]
+tuxcriba-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true

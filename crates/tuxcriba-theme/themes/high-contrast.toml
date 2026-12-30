@@ -1,0 +1,39 @@
+name = "High Contrast"
+description = "Maximum legibility: pure black, white and amber"
+mode = "dark"
+
+[colors]
+background = "#000000"
+surface = "#0a0a0a"
+editor_background = "#000000"
+text = "#ffffff"
+muted_text = "#d0d0d0"
+caret = "#ffcc00"
+selection = "#004080"
+selection_text = "#ffffff"
+accent = "#ffcc00"
+accent_text = "#000000"
+border = "#808080"
+button = "#1a1a1a"
+button_hover = "#333333"
+danger = "#ff5555"
+warning = "#ffcc00"
+status_bar = "#0a0a0a"
+status_text = "#d0d0d0"
+
+[typography]
+font_family = "sans-serif"
+ui_font_family = "sans-serif"
+font_size = 20.0
+ui_font_size = 15.0
+line_height = 1.7
+paragraph_spacing = 0.0
+first_line_indent = "\t"
+text_width_chars = 72
+
+[ui]
+padding = 18.0
+corner_radius = 0.0
+show_status_bar = true
+focus_mode = false
+focus_dim = 0.35

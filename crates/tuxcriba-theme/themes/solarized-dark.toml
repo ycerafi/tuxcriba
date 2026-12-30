@@ -1,0 +1,39 @@
+name = "Solarized Dark"
+description = "Solarized dark palette for night writing"
+mode = "dark"
+
+[colors]
+background = "#002b36"
+surface = "#073642"
+editor_background = "#002b36"
+text = "#93a1a1"
+muted_text = "#657b83"
+caret = "#b58900"
+selection = "#174453"
+selection_text = "#eee8d5"
+accent = "#2aa198"
+accent_text = "#002b36"
+border = "#0f4b59"
+button = "#073642"
+button_hover = "#0c4a58"
+danger = "#dc322f"
+warning = "#b58900"
+status_bar = "#073642"
+status_text = "#657b83"
+
+[typography]
+font_family = "monospace"
+ui_font_family = "sans-serif"
+font_size = 17.0
+ui_font_size = 14.0
+line_height = 1.65
+paragraph_spacing = 0.0
+first_line_indent = "\t"
+text_width_chars = 76
+
+[ui]
+padding = 16.0
+corner_radius = 4.0
+show_status_bar = true
+focus_mode = false
+focus_dim = 0.45

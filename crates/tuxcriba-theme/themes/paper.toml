@@ -1,0 +1,39 @@
+name = "Paper"
+description = "Clean daylight theme inspired by a blank page"
+mode = "light"
+
+[colors]
+background = "#f7f7f5"
+surface = "#eeeeea"
+editor_background = "#fdfdfb"
+text = "#24272c"
+muted_text = "#6b7078"
+caret = "#2f6f9f"
+selection = "#b9d6ea"
+selection_text = "#141b22"
+accent = "#2f6f9f"
+accent_text = "#ffffff"
+border = "#d7d7d2"
+button = "#e6e6e1"
+button_hover = "#dcdcd6"
+danger = "#b84343"
+warning = "#b8862b"
+status_bar = "#eeeeea"
+status_text = "#6b7078"
+
+[typography]
+font_family = "serif"
+ui_font_family = "sans-serif"
+font_size = 18.0
+ui_font_size = 14.0
+line_height = 1.6
+paragraph_spacing = 0.0
+first_line_indent = "\t"
+text_width_chars = 78
+
+[ui]
+padding = 16.0
+corner_radius = 4.0
+show_status_bar = true
+focus_mode = false
+focus_dim = 0.45

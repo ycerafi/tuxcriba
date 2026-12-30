@@ -1,0 +1,39 @@
+name = "Solarized Light"
+description = "Solarized light palette with balanced contrast"
+mode = "light"
+
+[colors]
+background = "#fdf6e3"
+surface = "#eee8d5"
+editor_background = "#fdf6e3"
+text = "#586e75"
+muted_text = "#93a1a1"
+caret = "#b58900"
+selection = "#d3e1e2"
+selection_text = "#002b36"
+accent = "#268bd2"
+accent_text = "#fdf6e3"
+border = "#d9d2be"
+button = "#eee8d5"
+button_hover = "#e3dcc6"
+danger = "#dc322f"
+warning = "#b58900"
+status_bar = "#eee8d5"
+status_text = "#93a1a1"
+
+[typography]
+font_family = "serif"
+ui_font_family = "sans-serif"
+font_size = 18.0
+ui_font_size = 14.0
+line_height = 1.6
+paragraph_spacing = 0.0
+first_line_indent = "\t"
+text_width_chars = 78
+
+[ui]
+padding = 16.0
+corner_radius = 4.0
+show_status_bar = true
+focus_mode = false
+focus_dim = 0.45

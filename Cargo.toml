@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tuxcriba-core",
+    "crates/tuxcriba-theme",
+    "crates/tuxcriba-storage",
+    "crates/tuxcriba-ui",
+    "crates/tuxcriba-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[workspace.dependencies]
+tuxcriba-core = { path = "crates/tuxcriba-core" }
+tuxcriba-storage = { path = "crates/tuxcriba-storage" }
+tuxcriba-theme = { path = "crates/tuxcriba-theme" }
+tuxcriba-ui = { path = "crates/tuxcriba-ui" }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+fontdb = { version = "0.23", default-features = false, features = ["std", "fs"] }
+hex = "0.4"
+iced = { version = "0.14", features = ["advanced"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

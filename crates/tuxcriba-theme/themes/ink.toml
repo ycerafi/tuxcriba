@@ -1,0 +1,39 @@
+name = "Ink"
+description = "Low-glare dark theme for long writing sessions"
+mode = "dark"
+
+[colors]
+background = "#14161a"
+surface = "#1c1f26"
+editor_background = "#14161a"
+text = "#e6e6e6"
+muted_text = "#9aa0aa"
+caret = "#e6a23c"
+selection = "#2f4b6e"
+selection_text = "#ffffff"
+accent = "#d19a66"
+accent_text = "#14161a"
+border = "#2b303a"
+button = "#252a33"
+button_hover = "#303744"
+danger = "#c95c5c"
+warning = "#d1a65c"
+status_bar = "#1c1f26"
+status_text = "#9aa0aa"
+
+[typography]
+font_family = "serif"
+ui_font_family = "sans-serif"
+font_size = 18.0
+ui_font_size = 14.0
+line_height = 1.6
+paragraph_spacing = 0.0
+first_line_indent = "\t"
+text_width_chars = 78
+
+[ui]
+padding = 16.0
+corner_radius = 4.0
+show_status_bar = true
+focus_mode = false
+focus_dim = 0.45

@@ -1,0 +1,15 @@
+[package]
+name = "tuxcriba-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "iced-based manuscript editor, binder and theme controls for Tuxcriba"
+
+[dependencies]
+tuxcriba-core.workspace = true
+tuxcriba-storage.workspace = true
+tuxcriba-theme.workspace = true
+fontdb.workspace = true
+iced.workspace = true
+rfd.workspace = true
+tracing.workspace = true

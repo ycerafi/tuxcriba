@@ -1,0 +1,17 @@
+[package]
+name = "tuxcriba-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Atomic project persistence, backups and crash recovery for Tuxcriba"
+
+[dependencies]
+tuxcriba-core.workspace = true
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zip.workspace = true
