@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- Tuxcriba icon: Ink palette + indented manuscript with a focus-mode active line. -->
+  <rect x="30" y="30" width="452" height="452" rx="104" fill="#2b303a"/>
+  <rect x="36" y="36" width="440" height="440" rx="98" fill="#14161a"/>
+  <rect x="312" y="84" width="30" height="64" rx="10" fill="#d19a66"/>
+  <rect x="140" y="108" width="232" height="308" rx="22" fill="#e6e6e6"/>
+  <rect x="192" y="160" width="144" height="15" rx="7.5" fill="#252a33"/>
+  <rect x="172" y="200" width="164" height="15" rx="7.5" fill="#252a33"/>
+  <rect x="172" y="240" width="164" height="15" rx="7.5" fill="#b87432"/>
+  <rect x="172" y="280" width="140" height="15" rx="7.5" fill="#a4a8b0"/>
+  <rect x="172" y="320" width="164" height="15" rx="7.5" fill="#a4a8b0"/>
+  <rect x="172" y="360" width="98" height="15" rx="7.5" fill="#a4a8b0"/>
+</svg>

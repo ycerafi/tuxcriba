@@ -510,12 +510,30 @@ fn layout_sub_tab(state: &State) -> Element<'_, Message> {
             .font(ui_font)
             .text_size(ui_size)
             .on_toggle(Message::ThemeStatusBarToggled),
-        text(s.config_hint.clone().unwrap_or_else(|| {
-            "Focus-mode dimming and activation arrive with Focus mode in M6.".to_string()
-        }),)
+        checkbox(draft.ui.focus_mode)
+            .label("Start this theme with focus mode enabled")
+            .font(ui_font)
+            .text_size(ui_size)
+            .on_toggle(Message::ThemeFocusModeToggled),
+        slider_control(
+            ThemeSlider::FocusDim,
+            format!("{:.0}%", draft.ui.focus_dim * 100.0),
+            Space::new().into(),
+            state,
+        ),
+        text(
+            s.config_hint.clone().unwrap_or_else(|| {
+                "Focus mode also hides Binder and Info panels; toggle with the Focus button, Ctrl+Shift+F (Cmd+Shift+F), or leave with Esc."
+                    .to_string()
+            }),
+        )
         .font(ui_font)
         .size(ui_size - 2.0)
-        .style(text_color(colors.warning)),
+        .style(text_color(if s.config_hint.is_some() {
+            colors.warning
+        } else {
+            colors.muted_text
+        })),
     ]
     .spacing(10)
     .width(Fill);
@@ -772,6 +790,15 @@ fn general_tab(state: &State) -> Element<'_, Message> {
             .font(ui_font)
             .text_size(ui_size)
             .on_toggle(Message::StripIndentDefaultToggled),
+        checkbox(config.focus_mode_by_default)
+            .label("Start in focus mode by default")
+            .font(ui_font)
+            .text_size(ui_size)
+            .on_toggle(Message::FocusModeDefaultToggled),
+        text("Saved immediately to config.toml. A theme with [ui] focus_mode = true also starts focus mode on launch.")
+            .font(ui_font)
+            .size(ui_size - 2.0)
+            .style(text_color(colors.muted_text)),
         section_header("Smart typography (applies immediately)"),
         checkbox(config.writing.smart_quotes)
             .label("Smart quotes")
@@ -822,10 +849,6 @@ fn general_tab(state: &State) -> Element<'_, Message> {
             .font(ui_font)
             .text_size(ui_size)
             .on_toggle(|v| Message::WritingToggleSet(WritingToggle::Symbols, v)),
-        text("Focus mode on startup setting in config.toml is preserved (focus mode UI arrives in M6).")
-            .font(ui_font)
-            .size(ui_size - 2.0)
-            .style(text_color(colors.muted_text)),
     ]
     .spacing(10)
     .width(Fill);

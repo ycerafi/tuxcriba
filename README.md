@@ -8,21 +8,15 @@ not typesetting.
 
 ## Status
 
-**Milestone M5 complete** — an in-app **theme editor** with live preview and
-user TOML overrides, **font pickers and font importing** (system fonts, custom
-`fonts/` folder, runtime font loading), and a **general settings** dialog for
-autosave, backups, and smart typography. All of it sits on top of the M4
-`Scrivener`-style binder, scene metadata inspector, project-wide search, and
-continuous **Scrivenings** view, and the M3 continuous-flow prose editor
-(`iced` 0.14, `cosmic-text` shaping) with literal first-line paragraph indent,
-smart typography, single-step undo/redo, and journaled autosave writing `.tux` +
-`.txt` twins. Closing the window always flushes pending edits to disk before
-exiting.
+**Milestone M6 complete** — a **recent files library**, **focus mode** with
+non-active-line dimming, and **packaging/docs/icon assets** for Windows, Linux
+and macOS. The app also carries M5's in-app theme editor/font importing/General
+settings, plus M4's binder, inspector, project search and Scrivenings.
+Persistence is crash-safe. Tuxcriba is still in **pre-1.0 active development**.
 
-Earlier milestones (M0–M4) provide the manuscript model, `.tux` + `.txt` codec,
-smart typography rules, journaled paired saves, paired backups, crash recovery,
-the `tuxcriba` maintenance CLI, the single-scene editor window, binder, scene
-metadata, search, and Scrivenings.
+It is usable for real drafting, and the storage format is designed to be safe
+and forward-compatible. Because it is pre-1.0, expect rough edges and the
+occasional breaking change while the core workflow settles.
 
 ## Decisions
 
@@ -66,13 +60,14 @@ cargo run -p tuxcriba-cli -- path/to/novel.tux
 cargo build --release -p tuxcriba-cli
 ```
 
-The toolbar provides **New**, **Open…**, **Save As…**, **Save**, **Undo**,
-**Redo**, view toggles (**Scene** / **Scrivenings**), and panel toggles
-(**Binder**, **Find**, **Info**, **Settings**). The status bar shows word count,
-character count, live save state, the active scene (or `Scrivenings · <scene>`
-context), and the active theme. Open/New/Save As also record entries in the
-recent-files list, and autosave flushes pending edits whenever you switch
-manuscripts.
+The toolbar provides **New**, **Library**, **Open…**, **Save As…**,
+**Save**, **Undo**, **Redo**, view toggles (**Scene** / **Scrivenings**), and
+panel toggles (**Binder**, **Find**, **Info**, **Focus**, **Settings**). The
+window title shows `Tuxcriba — {project title}`. The status bar shows word
+count, character count, live save state, the active scene (or
+`Scrivenings · <scene>` context), the active theme, and a Focus indicator when
+focus mode is active. Open/New/Save As also record entries in the recent-files
+list, and autosave flushes pending edits whenever you switch manuscripts.
 
 | Action | Shortcut (Windows/Linux / macOS) |
 |---|---|
@@ -81,11 +76,14 @@ manuscripts.
 | Save now (`.tux` + `.txt`) | `Ctrl+S` / `Cmd+S` (works in prose and the Synopsis box; toolbar **Save** works anywhere) |
 | Open `.tux` project | `Ctrl+O` / `Cmd+O` |
 | New `.tux` project | `Ctrl+N` / `Cmd+N` |
-| Open project search | `Ctrl+F` / `Cmd+F` (works in prose and metadata fields) |
+| Open project search | `Ctrl+F` / `Cmd+F` (works in prose and metadata fields; not Shift+F) |
+| Toggle focus mode | `Ctrl+Shift+F` / `Cmd+Shift+F` (or toolbar **Focus**) |
+| Open recent files library | `Ctrl+L` / `Cmd+L` (or toolbar **Library**) |
 | Next match (search box focused) | `Enter` |
 | Next / previous match (anywhere while search is open) | `F3` / `Shift+F3` |
 | Open settings & theme editor | `Ctrl+,` / `Cmd+,` (or toolbar **Settings**) |
-| Close settings (then search) | `Esc` (closes settings first if open, then search; search also has `×` / **Find**) |
+| Close / step out | `Esc` closes Settings, then Library, then Find, then exits Focus mode |
+| Library filter / selection | type to filter; `Up`/`Down` select; `Enter` opens selected; **Remove** forgets entry (file kept) |
 
 Standard editing and motion keys (arrows, word/line jumps, selection, `Ctrl+A`,
 `Ctrl+C`/`Ctrl+X`/`Ctrl+V`) use the native editor widget bindings. `Save As…` is
@@ -217,7 +215,9 @@ settings (if Find was open behind it, `Esc` closes settings first and a second
     `#RGB` shorthand normalized on `Enter`, plus a live WCAG contrast ratio for
     prose text on the editor background) or **Layout** (prose/UI font size, line
     height, column width, padding, corner radius, literal first-line indent with
-    `Tab` / `2 spaces` / `4 spaces` / `None` presets, and status-bar visibility).
+    `Tab` / `2 spaces` / `4 spaces` / `None` presets, and status-bar visibility),
+    plus **Start this theme with focus mode enabled** and **Focus mode non-active
+    line opacity** (0% = fully dimmed, 100% = no dimming).
   - **Save** writes `<config dir>/themes/<Name>.toml` and makes it the active
     theme. Bundled theme files are never modified — saving under a built-in
     name (like `Paper`) creates a user override in `<config dir>/themes/`.
@@ -258,8 +258,30 @@ settings (if Find was open behind it, `Esc` closes settings first and a second
     smart guillemets, smart symbols/arrows) and **Quote style** (**Curly “…”** or
     **Spanish «…»**) apply immediately to subsequent typing and persist in
     `config.toml` under `[writing]`.
-  - `focus_mode_by_default` in `config.toml` and `focus_mode` / `focus_dim` in
-    themes are preserved untouched; focus mode itself arrives in **M6**.
+  - **Start in focus mode by default** persists `focus_mode_by_default` in
+    `config.toml` immediately. A theme with `[ui] focus_mode = true` also starts
+    the session in focus mode.
+
+### Focus mode
+
+Focus mode is a writing-session toggle (toolbar **Focus** or `Ctrl+Shift+F` /
+`Cmd+Shift+F`). It hides the Binder and Info panels while active and keeps the
+current prose, cursor, selection and undo history intact. The active caret line
+(or selection lines) stays at full contrast; non-active lines are dimmed using
+the active theme's `ui.focus_dim` opacity (`0.0` = invisible, `1.0` = same as
+normal text). Press `Esc` to exit focus mode when no Settings/Library/Find
+surface is open; opening Binder/Info while focused exits focus mode and restores
+that panel.
+
+### Recent files library
+
+The Library modal (`Ctrl+L` / `Cmd+L` or toolbar **Library**) lists manuscripts
+recorded in `recent.json` (title, path, word count, last-opened UTC). You can
+filter by title/path, move with `Up`/`Down`, open with `Enter` or click a row,
+or use **Open .tux…** / **New…** from inside the modal. Missing files are
+labeled clearly and never recreated; **Remove** only forgets the list entry and
+never deletes `.tux`/`.txt` files. Opening another manuscript from the library
+flushes pending edits from the current manuscript before switching.
 
 You can still edit TOML files directly if you prefer:
 
@@ -272,6 +294,49 @@ You can still edit TOML files directly if you prefer:
   `<config dir>/fonts/`; they are loaded on startup (or via **Reload fonts**).
   Set `typography.font_family` (and optionally `ui_font_family`) in your theme
   TOML to the font's family name.
+
+## Packaging
+
+Release/package scripts live under `packaging/` and produce artifacts in `dist/`
+(git-ignored). Packaging is unsigned; OS smart-screen/gatekeeper warnings are
+expected until releases are signed.
+
+### Windows (portable zip)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-portable.ps1
+```
+
+Output: `dist/tuxcriba-<version>-windows-x86_64/` and
+`dist/tuxcriba-<version>-windows-x86_64.zip` (+ `.sha256`). The script stages
+`tuxcriba.exe`, `README.md`, and icon assets. Pass `-SkipBuild` to repackage an
+existing `target\release\tuxcriba.exe`.
+
+### Linux (portable tarball)
+
+```sh
+./packaging/linux/build-tarball.sh
+```
+
+Output: `dist/tuxcriba-<version>-linux-<arch>.tar.gz` (+ `.sha256`) containing
+the binary, desktop entry, MIME XML, and hicolor icons. For a native `.deb` on
+Linux, install `cargo-deb` and run `cargo deb -p tuxcriba-cli` (metadata is in
+`crates/tuxcriba-cli/Cargo.toml`).
+
+### macOS (`.app` + zip)
+
+```sh
+./packaging/macos/build-app.sh
+# or: ./packaging/macos/build-app.sh aarch64-apple-darwin
+```
+
+Output: `dist/Tuxcriba.app` and `dist/Tuxcriba-macos-<arch>.zip` (+ `.sha256`).
+The bundle includes `assets/icon.icns` and declares the `.tux` document type
+(`io.github.ycerafi.tuxcriba.manuscript`).
+
+GitHub Actions workflow: `.github/workflows/release.yml` builds on tags (`v*`)
+and manual dispatch, uploads artifacts, and publishes release assets on tag
+builds.
 
 ## Running the headless tools (CLI)
 
@@ -300,6 +365,9 @@ for both GUI and CLI runs:
 - Windows: `%APPDATA%\tuxcriba`
 - Linux: `~/.config/tuxcriba`
 - macOS: `~/Library/Application Support/tuxcriba`
+
+GUI startup also applies the window icon from `assets/icon.rgba` (generated from
+`assets/icon.svg` by `packaging/icons/generate_icons.py`).
 
 ## Creating a theme
 
@@ -341,6 +409,14 @@ options (`strip_indent`, `include_folder_titles`, `scene_separator`); the
 **Settings → General**) sets the `strip_indent` default for newly created or
 imported projects.
 
+Focus-mode theme settings live under `[ui]` in a theme TOML:
+
+```toml
+[ui]
+focus_mode = false   # true starts focus mode when this theme is loaded at startup
+focus_dim = 0.45     # non-active line opacity in focus mode (0.0..1.0)
+```
+
 ## Persistence
 
 Each save writes an `InProgress` journal, atomically replaces `.tux` then `.txt`,
@@ -377,4 +453,4 @@ after (`after-delete`), and refuse to delete if the pre-delete save fails.
   prose and UI fonts with filterable catalog, runtime custom font importing
   into `fonts/` and manual reload, and General settings for autosave/backups/
   recent limit, new-project plain-text indent default, and smart typography
-- **M6** — recent files library, focus mode, packaging and docs
+- **M6 (done)** — recent files library, focus mode, packaging, icons and docs

@@ -188,6 +188,7 @@ pub enum ThemeSlider {
     TextWidthChars,
     Padding,
     CornerRadius,
+    FocusDim,
 }
 
 impl ThemeSlider {
@@ -200,6 +201,7 @@ impl ThemeSlider {
             ThemeSlider::TextWidthChars => "Writing column width (characters)",
             ThemeSlider::Padding => "Window padding",
             ThemeSlider::CornerRadius => "Corner radius",
+            ThemeSlider::FocusDim => "Focus mode non-active line opacity",
         }
     }
 
@@ -212,12 +214,13 @@ impl ThemeSlider {
             ThemeSlider::TextWidthChars => (30.0, 200.0),
             ThemeSlider::Padding => (0.0, 64.0),
             ThemeSlider::CornerRadius => (0.0, 32.0),
+            ThemeSlider::FocusDim => (0.0, 1.0),
         }
     }
 
     pub fn step(self) -> f32 {
         match self {
-            ThemeSlider::LineHeight => 0.05,
+            ThemeSlider::LineHeight | ThemeSlider::FocusDim => 0.05,
             _ => 1.0,
         }
     }
@@ -232,6 +235,7 @@ impl ThemeSlider {
             ThemeSlider::TextWidthChars => f32::from(t.text_width_chars),
             ThemeSlider::Padding => draft.ui.padding,
             ThemeSlider::CornerRadius => draft.ui.corner_radius,
+            ThemeSlider::FocusDim => draft.ui.focus_dim,
         }
     }
 }
@@ -642,8 +646,29 @@ impl SettingsUiState {
             ThemeSlider::TextWidthChars => self.draft.typography.text_width_chars = clamped as u16,
             ThemeSlider::Padding => self.draft.ui.padding = clamped,
             ThemeSlider::CornerRadius => self.draft.ui.corner_radius = clamped,
+            ThemeSlider::FocusDim => self.draft.ui.focus_dim = clamped,
         }
         self.apply_draft(theme);
+    }
+
+    /// Live-preview the theme's `ui.focus_mode` flag (persisted with Save).
+    pub fn set_focus_mode(&mut self, enabled: bool, theme: &mut Theme) {
+        self.draft.ui.focus_mode = enabled;
+        self.apply_draft(theme);
+    }
+
+    /// Persist `focus_mode_by_default` in `config.toml` immediately, rolling
+    /// back on write failure (same pattern as strip-indent default).
+    pub fn set_focus_default(&mut self, enabled: bool, config: &mut AppConfig, paths: &Paths) {
+        let old = config.focus_mode_by_default;
+        config.focus_mode_by_default = enabled;
+        if let Err(e) = config.save(&paths.config_file()) {
+            config.focus_mode_by_default = old;
+            self.config_hint = Some(format!("Could not save config.toml: {e}"));
+        } else {
+            self.config_hint = None;
+            self.status = Some("Startup focus mode setting saved to config.toml".into());
+        }
     }
 
     pub fn set_font_size_input(&mut self, value: String, theme: &mut Theme) {
@@ -1494,6 +1519,61 @@ mod tests {
         settings.set_font_size_input("24".into(), &mut theme);
         assert_eq!(theme.typography.font_size, 24.0);
         assert!(theme.validate().is_ok());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn focus_slider_and_focus_defaults_validate_and_persist() {
+        let (root, paths) = temp_paths("focus-settings");
+        let mut theme = ThemeRegistry::builtin().get_or_default("Ink").clone();
+        let mut config = AppConfig::default();
+        let mut settings = SettingsUiState::new(&theme, &config, &paths);
+
+        assert_eq!(ThemeSlider::FocusDim.range(), (0.0, 1.0));
+        assert!((ThemeSlider::FocusDim.step() - 0.05).abs() < f32::EPSILON);
+
+        settings.set_slider(ThemeSlider::FocusDim, 0.35, &mut theme);
+        assert!((theme.ui.focus_dim - 0.35).abs() < f32::EPSILON);
+        assert_eq!(settings.draft.ui.focus_dim, theme.ui.focus_dim);
+        assert!((ThemeSlider::FocusDim.value(&settings.draft) - 0.35).abs() < f32::EPSILON);
+        assert!(theme.validate().is_ok());
+
+        // Out-of-range values clamp into 0.0..=1.0 and round to 2 decimals.
+        settings.set_slider(ThemeSlider::FocusDim, 2.7, &mut theme);
+        assert_eq!(theme.ui.focus_dim, 1.0);
+        settings.set_slider(ThemeSlider::FocusDim, -0.4, &mut theme);
+        assert_eq!(theme.ui.focus_dim, 0.0);
+        settings.set_slider(ThemeSlider::FocusDim, 0.333, &mut theme);
+        assert!((theme.ui.focus_dim - 0.33).abs() < f32::EPSILON);
+        assert!(theme.validate().is_ok());
+
+        // Theme focus toggle previews live into draft and theme.
+        settings.set_focus_mode(true, &mut theme);
+        assert!(theme.ui.focus_mode);
+        assert!(settings.draft.ui.focus_mode);
+        settings.set_focus_mode(false, &mut theme);
+        assert!(!theme.ui.focus_mode);
+        assert!(!settings.draft.ui.focus_mode);
+
+        // Startup default persists in config.toml without requiring a theme save.
+        assert!(!config.focus_mode_by_default);
+        settings.set_focus_default(true, &mut config, &paths);
+        assert!(config.focus_mode_by_default);
+        assert!(
+            AppConfig::load(&paths.config_file())
+                .unwrap()
+                .focus_mode_by_default
+        );
+        assert!(settings.status.is_some());
+
+        settings.set_focus_default(false, &mut config, &paths);
+        assert!(!config.focus_mode_by_default);
+        assert!(
+            !AppConfig::load(&paths.config_file())
+                .unwrap()
+                .focus_mode_by_default
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

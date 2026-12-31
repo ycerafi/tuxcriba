@@ -1,6 +1,7 @@
 //! Custom `text_editor` highlighter that renders search matches even while the
 //! prose editor itself is unfocused (e.g. while typing in the search box, where
-//! `iced`'s native selection highlight is not drawn).
+//! `iced`'s native selection highlight is not drawn), plus focus-mode dimming
+//! of non-active lines.
 
 use std::ops::Range;
 
@@ -20,8 +21,14 @@ pub struct SearchHighlightSettings {
     pub line_starts: Vec<usize>,
     /// Global `(start, end)` byte range of the active match, if any.
     pub current: Option<(usize, usize)>,
+    /// Inclusive `(first, last)` buffer line range kept at full opacity in
+    /// focus mode; `None` disables focus-mode dimming.
+    pub focus_active: Option<(usize, usize)>,
     pub match_color: Color,
     pub current_color: Color,
+    /// Precomputed dimmed text color: `colors.text` at `ui.focus_dim` opacity
+    /// composited over `colors.editor_background`.
+    pub dim_color: Color,
     pub font: Font,
     pub current_font: Font,
 }
@@ -32,6 +39,7 @@ impl SearchHighlightSettings {
         query: &str,
         case_sensitive: bool,
         current: Option<(usize, usize)>,
+        focus_active: Option<(usize, usize)>,
         theme: &Theme,
         font: Font,
     ) -> Self {
@@ -40,8 +48,10 @@ impl SearchHighlightSettings {
             case_sensitive,
             line_starts: line_starts(text),
             current,
+            focus_active,
             match_color: iced_color(theme.colors.accent),
             current_color: iced_color(current_match_color(theme)),
+            dim_color: focus_dim_color(theme),
             font,
             current_font: Font {
                 weight: Weight::Bold,
@@ -87,14 +97,33 @@ impl Highlighter for SearchHighlighter {
         let line_index = self.next_line;
         self.next_line = self.next_line.saturating_add(1);
 
+        let mut out: Vec<(Range<usize>, MatchStyle)> = Vec::new();
+
+        // Dim span first (normal font so glyph metrics and wrapping never
+        // change). Search match spans are appended after it: `cosmic-text`'s
+        // `AttrsList::add_span` removes earlier overlapping parts of spans,
+        // so search matches stay fully legible on dimmed lines.
+        if let Some((active_start, active_end)) = self.settings.focus_active {
+            let is_active = line_index >= active_start && line_index <= active_end;
+            if !is_active && !line.is_empty() {
+                out.push((
+                    0..line.len(),
+                    MatchStyle {
+                        color: self.settings.dim_color,
+                        font: self.settings.font,
+                    },
+                ));
+            }
+        }
+
         if self.settings.query.is_empty() {
-            return Vec::new().into_iter();
+            return out.into_iter();
         }
         let Some(&line_start) = self.settings.line_starts.get(line_index) else {
-            return Vec::new().into_iter();
+            return out.into_iter();
         };
 
-        let out: Vec<(Range<usize>, MatchStyle)> =
+        out.extend(
             find_matches(line, &self.settings.query, self.settings.case_sensitive)
                 .into_iter()
                 .map(|(s, e)| {
@@ -112,8 +141,8 @@ impl Highlighter for SearchHighlighter {
                         }
                     };
                     (s..e, style)
-                })
-                .collect();
+                }),
+        );
         out.into_iter()
     }
 
@@ -121,10 +150,10 @@ impl Highlighter for SearchHighlighter {
         // `iced_graphics::text::Editor::highlight` rebuilds `AttrsList` only for
         // lines `current_line()..=last_visible_line` and returns early when
         // `current_line() > last_visible_line`. Returning `usize::MAX` for an
-        // empty query therefore skipped rebuilding and left stale highlight
-        // spans (colors + Bold) painted after closing search or clearing the
-        // query. `highlight_line` emits zero spans when `query` is empty, so
-        // returning `next_line` resets every visible line cleanly.
+        // empty query or inactive focus mode would skip rebuilding and leave
+        // stale spans behind. `update` resets `next_line` to 0 (and `focus_active`
+        // changes whenever the caret's line range changes), so `highlight_line`
+        // cleanly rebuilds every visible line.
         self.next_line
     }
 }
@@ -149,6 +178,17 @@ fn line_starts(text: &str) -> Vec<usize> {
 fn mix(a: ThemeColor, b: ThemeColor, t: f32) -> ThemeColor {
     let channel = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
     ThemeColor::rgb(channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b))
+}
+
+/// Non-active line color: `colors.text` composited at `ui.focus_dim` opacity
+/// (`0.0` = invisible against background, `1.0` = full text color).
+fn focus_dim_color(theme: &Theme) -> Color {
+    let opacity = theme.ui.focus_dim.clamp(0.0, 1.0);
+    iced_color(mix(
+        theme.colors.text,
+        theme.colors.editor_background,
+        1.0 - opacity,
+    ))
 }
 
 fn contrast_ratio(a: ThemeColor, b: ThemeColor) -> f32 {
@@ -192,6 +232,7 @@ mod tests {
             text,
             "match",
             false,
+            None,
             None,
             &Theme::default(),
             Font::DEFAULT,
@@ -254,7 +295,7 @@ mod tests {
         let text = "match one\nmatch two\nmatch three";
         let theme = Theme::default();
         let settings =
-            SearchHighlightSettings::new(text, "match", true, None, &theme, Font::DEFAULT);
+            SearchHighlightSettings::new(text, "match", true, None, None, &theme, Font::DEFAULT);
         let mut h = SearchHighlighter::new(&settings);
 
         // Full pass advances cursor to end.
@@ -311,8 +352,15 @@ mod tests {
         let lines = ["the cat sat", "dog and cat", "another cat"];
         let text = lines.join("\n");
         let theme = Theme::default();
-        let settings =
-            SearchHighlightSettings::new(&text, "cat", false, Some((4, 7)), &theme, Font::DEFAULT);
+        let settings = SearchHighlightSettings::new(
+            &text,
+            "cat",
+            false,
+            Some((4, 7)),
+            None,
+            &theme,
+            Font::DEFAULT,
+        );
         let mut h = SearchHighlighter::new(&settings);
 
         // Initial draw with search open highlights all 3 visible lines.
@@ -353,5 +401,174 @@ mod tests {
             let c = current_match_color(&theme);
             assert!(contrast_ratio(c, theme.colors.editor_background) >= 4.5);
         }
+    }
+
+    fn simulate_draw_spans(
+        h: &mut SearchHighlighter,
+        lines: &[&str],
+    ) -> Vec<Vec<(Range<usize>, MatchStyle)>> {
+        let last_visible = lines.len() - 1;
+        let start = h.current_line();
+        if start > last_visible {
+            return Vec::new();
+        }
+        (start..=last_visible)
+            .map(|i| h.highlight_line(lines[i]).collect())
+            .collect()
+    }
+
+    #[test]
+    fn focus_mode_dims_inactive_lines_only_and_handles_empty_lines() {
+        let lines = ["first", "", "third", "fourth"];
+        let text = lines.join("\n");
+        let mut theme = Theme::default();
+        theme.ui.focus_dim = 0.45;
+        let expected_dim = iced_color(mix(theme.colors.text, theme.colors.editor_background, 0.55));
+
+        let settings = SearchHighlightSettings::new(
+            &text,
+            "",
+            false,
+            None,
+            Some((2, 2)),
+            &theme,
+            Font::DEFAULT,
+        );
+        let mut h = SearchHighlighter::new(&settings);
+        let spans = simulate_draw_spans(&mut h, &lines);
+        assert_eq!(spans.len(), 4);
+
+        // Line 0 dimmed over its full byte range with normal (non-bold) font.
+        assert_eq!(spans[0].len(), 1);
+        assert_eq!(spans[0][0].0, 0..5);
+        assert_eq!(spans[0][0].1.color, expected_dim);
+        assert_eq!(spans[0][0].1.font, settings.font);
+        assert_eq!(spans[0][0].1.font.weight, Weight::Normal);
+
+        // Empty inactive line emits no invalid 0..0 span.
+        assert!(spans[1].is_empty());
+
+        // Active caret line is untouched.
+        assert!(spans[2].is_empty());
+
+        // Line below caret is dimmed.
+        assert_eq!(spans[3].len(), 1);
+        assert_eq!(spans[3][0].0, 0..6);
+    }
+
+    #[test]
+    fn focus_active_selection_range_and_opacity_extremes() {
+        let lines = ["l0", "l1", "l2", "l3", "l4"];
+        let text = lines.join("\n");
+
+        for theme_name in ["Ink", "Paper"] {
+            let mut theme = tuxcriba_theme::ThemeRegistry::builtin()
+                .get_or_default(theme_name)
+                .clone();
+            theme.ui.focus_dim = 0.45;
+            let text_color = theme.colors.text;
+            let bg = theme.colors.editor_background;
+
+            // Non-active dim color has strictly less contrast than full text
+            // on both dark and light themes, and stays distinguishable.
+            let dim_theme_color = mix(text_color, bg, 0.55);
+            assert_eq!(focus_dim_color(&theme), iced_color(dim_theme_color));
+            let full_c = contrast_ratio(text_color, bg);
+            let dim_c = contrast_ratio(dim_theme_color, bg);
+            assert!(
+                dim_c < full_c && dim_c > 1.2,
+                "{theme_name}: dim contrast {dim_c} must sit between bg and {full_c}"
+            );
+
+            // Selection spanning lines 1..=3 leaves 1, 2, 3 undimmed.
+            let settings = SearchHighlightSettings::new(
+                &text,
+                "",
+                false,
+                None,
+                Some((1, 3)),
+                &theme,
+                Font::DEFAULT,
+            );
+            let mut h = SearchHighlighter::new(&settings);
+            let spans = simulate_draw_spans(&mut h, &lines);
+            let dimmed: Vec<bool> = spans.iter().map(|s| !s.is_empty()).collect();
+            assert_eq!(dimmed, vec![true, false, false, false, true]);
+
+            // Opacity extremes: 0.0 -> background color, 1.0 -> text color.
+            theme.ui.focus_dim = 0.0;
+            assert_eq!(
+                focus_dim_color(&theme),
+                iced_color(theme.colors.editor_background)
+            );
+            theme.ui.focus_dim = 1.0;
+            assert_eq!(focus_dim_color(&theme), iced_color(theme.colors.text));
+        }
+    }
+
+    #[test]
+    fn search_matches_override_dimming_and_toggling_focus_off_resets_all() {
+        let lines = ["alpha cat", "beta cat", "gamma"];
+        let text = lines.join("\n");
+        let theme = Theme::default();
+        // "alpha cat" is 9 bytes + '\n' = 10; line 1's "cat" is local 5..8,
+        // so its global range is (15, 18).
+        let settings = SearchHighlightSettings::new(
+            &text,
+            "cat",
+            false,
+            Some((15, 18)),
+            Some((2, 2)),
+            &theme,
+            Font::DEFAULT,
+        );
+        let mut h = SearchHighlighter::new(&settings);
+        let spans = simulate_draw_spans(&mut h, &lines);
+
+        // Line 0: dim span covers whole line first, then match span 6..9 on top.
+        assert_eq!(spans[0].len(), 2);
+        assert_eq!(spans[0][0].0, 0..9);
+        assert_eq!(spans[0][0].1.color, settings.dim_color);
+        assert_eq!(spans[0][1].0, 6..9);
+        assert_eq!(spans[0][1].1.color, settings.match_color);
+
+        // Line 1 has the active match (bold + current_color) after dim span.
+        assert_eq!(spans[1].len(), 2);
+        assert_eq!(spans[1][1].0, 5..8);
+        assert_eq!(spans[1][1].1.color, settings.current_color);
+        assert_eq!(spans[1][1].1.font, settings.current_font);
+
+        // Line 2 is active: only search spans if matched (no match -> empty).
+        assert!(spans[2].is_empty());
+
+        // Moving caret to line 0 updates settings -> `update` resets to line 0.
+        let moved = SearchHighlightSettings {
+            focus_active: Some((0, 0)),
+            ..settings.clone()
+        };
+        h.update(&moved);
+        assert_eq!(h.current_line(), 0);
+        let spans_moved = simulate_draw_spans(&mut h, &lines);
+        assert_eq!(spans_moved.len(), 3);
+        assert_eq!(spans_moved[0].len(), 1, "line 0 active: only search match");
+        assert_eq!(spans_moved[0][0].1.color, settings.match_color);
+        assert_eq!(
+            spans_moved[1].len(),
+            2,
+            "line 1 now dimmed under search match"
+        );
+
+        // Turning focus mode off with search closed rebuilds every line clean.
+        let off = SearchHighlightSettings {
+            query: String::new(),
+            current: None,
+            focus_active: None,
+            ..settings
+        };
+        h.update(&off);
+        assert_eq!(h.current_line(), 0);
+        let cleared = simulate_draw_spans(&mut h, &lines);
+        assert_eq!(cleared.len(), 3);
+        assert!(cleared.iter().all(|s| s.is_empty()));
     }
 }

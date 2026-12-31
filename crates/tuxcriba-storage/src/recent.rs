@@ -72,6 +72,32 @@ impl RecentFiles {
             entry.missing = !entry.path.exists();
         }
     }
+
+    /// Forget the entry at `index` in the MRU list. Only removes the list
+    /// entry — never touches the manuscript file on disk.
+    pub fn remove_at(&mut self, index: usize) -> Option<RecentEntry> {
+        if index < self.entries.len() {
+            Some(self.entries.remove(index))
+        } else {
+            None
+        }
+    }
+
+    /// Forget entries pointing at `path` (matched by canonical path key).
+    /// Returns `true` when at least one entry was removed. Never touches the
+    /// manuscript file on disk.
+    pub fn remove_path(&mut self, path: &Path) -> bool {
+        let key = canonical_key(path);
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| canonical_key(&entry.path) != key);
+        self.entries.len() != before
+    }
+
+    /// Forget every entry in the list. Never touches manuscript files on disk.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 fn canonical_key(path: &Path) -> PathBuf {
@@ -109,6 +135,63 @@ mod tests {
         std::fs::remove_file(&b).unwrap();
         recent.refresh_missing();
         assert!(recent.entries[1].missing);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_and_clear_only_forget_list_entries_never_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tuxcriba-recent-remove-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("recent.json");
+
+        let a = dir.join("alpha.tux");
+        let b = dir.join("beta.tux");
+        let c = dir.join("gamma.tux");
+        for file in [&a, &b, &c] {
+            std::fs::write(file, b"placeholder").unwrap();
+        }
+
+        let mut recent = RecentFiles::default();
+        recent.record(&Project::new("Alpha"), &a, 10).unwrap();
+        recent.record(&Project::new("Beta"), &b, 10).unwrap();
+        recent.record(&Project::new("Gamma"), &c, 10).unwrap();
+        assert_eq!(recent.entries.len(), 3);
+        assert_eq!(recent.entries[0].title, "Gamma");
+
+        // remove_at bounds + targeted removal; files stay on disk.
+        assert!(recent.remove_at(99).is_none());
+        let removed = recent.remove_at(1).unwrap();
+        assert_eq!(removed.title, "Beta");
+        assert_eq!(recent.entries.len(), 2);
+        assert_eq!(recent.entries[0].title, "Gamma");
+        assert_eq!(recent.entries[1].title, "Alpha");
+        assert!(b.exists());
+
+        // remove_path canonical matching, missing path returns false.
+        assert!(!recent.remove_path(&dir.join("absent.tux")));
+        assert!(recent.remove_path(&a));
+        assert_eq!(recent.entries.len(), 1);
+        assert!(!recent.remove_path(&a));
+        assert!(a.exists());
+
+        // Persisted form reflects removals.
+        recent.save(&json).unwrap();
+        assert_eq!(RecentFiles::load(&json).unwrap(), recent);
+
+        // clear empties list and never deletes manuscript files.
+        recent.clear();
+        assert!(recent.entries.is_empty());
+        recent.save(&json).unwrap();
+        assert!(RecentFiles::load(&json).unwrap().entries.is_empty());
+        assert!(a.exists() && b.exists() && c.exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

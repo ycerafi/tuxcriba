@@ -6,11 +6,14 @@
 //! label), highlighted manuscript search, and continuous multi-scene editing
 //! with protected scene-break separators. M5 adds the in-app theme editor with
 //! live preview, system/custom font pickers and font importing, and the
-//! general settings dialog.
+//! general settings dialog. M6 adds the recent files library, focus mode with
+//! non-active line dimming, and application icons.
 
 mod editor;
 mod fonts;
 mod highlight;
+mod library;
+mod library_view;
 mod panels;
 mod settings;
 mod settings_view;
@@ -24,7 +27,7 @@ use iced::futures::Stream;
 use iced::keyboard::{key, Key};
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{column, container, operation, row, text, text_editor, Space, Stack};
-use iced::{Center, Element, Event, Fill, Settings, Subscription, Task};
+use iced::{window, Center, Element, Event, Fill, Settings, Subscription, Task};
 use tuxcriba_core::{
     byte_offset_to_position, count_words, normalize_newlines, position_to_byte_offset,
     reconcile_edit, search_project, AppConfig, BinderNode, Paths, Project, QuoteStyle, Scrivening,
@@ -38,6 +41,7 @@ use tuxcriba_theme::{Theme, ThemeMode, ThemeRegistry};
 
 use editor::EditorState;
 use highlight::{format_match, SearchHighlightSettings, SearchHighlighter};
+use library::LibraryUiState;
 use panels::{
     collect_folder_scopes, display_title, NODE_TITLE_INPUT_ID, PROSE_EDITOR_ID, SEARCH_INPUT_ID,
 };
@@ -140,6 +144,21 @@ pub enum Message {
     StripIndentDefaultToggled(bool),
     WritingToggleSet(settings::WritingToggle, bool),
     QuoteStyleSelected(QuoteStyle),
+    // Focus mode & recent files library (M6)
+    ToggleFocusMode,
+    ThemeFocusModeToggled(bool),
+    FocusModeDefaultToggled(bool),
+    OpenLibrary,
+    CloseLibrary,
+    ToggleLibrary,
+    LibraryFilterChanged(String),
+    LibraryOpenIndex(usize),
+    LibraryOpenSelected,
+    LibrarySelectPrev,
+    LibrarySelectNext,
+    LibraryRemoveIndex(usize),
+    LibraryOpenDialog,
+    LibraryNewDialog,
 }
 
 pub struct State {
@@ -172,6 +191,8 @@ pub struct State {
     pending_delete_id: Option<String>,
     settings: settings::SettingsUiState,
     loaded_font_paths: Vec<PathBuf>,
+    focus_mode: bool,
+    library: LibraryUiState,
 }
 
 /// Launch the Tuxcriba GUI with the given application paths and an optional
@@ -202,8 +223,13 @@ pub fn run(paths: Paths, initial_file: Option<PathBuf>) -> iced::Result {
     .settings(settings)
     .theme(|state: &State| iced_theme(&state.theme))
     .title(|state: &State| format!("Tuxcriba — {}", state.title))
-    .window_size((1180.0, 820.0))
-    .exit_on_close_request(false)
+    .window(window::Settings {
+        icon: window::icon::from_rgba(include_bytes!("../../../assets/icon.rgba").to_vec(), 64, 64)
+            .ok(),
+        size: (1180.0, 820.0).into(),
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    })
     .subscription(subscription)
     .run()
 }
@@ -232,7 +258,18 @@ fn global_key_event(
     };
 
     if modifiers.command() && !modifiers.alt() && key.to_latin(physical_key) == Some('f') {
-        return Some(Message::OpenSearch);
+        return Some(if modifiers.shift() {
+            Message::ToggleFocusMode
+        } else {
+            Message::OpenSearch
+        });
+    }
+    if modifiers.command()
+        && !modifiers.alt()
+        && !modifiers.shift()
+        && key.to_latin(physical_key) == Some('l')
+    {
+        return Some(Message::ToggleLibrary);
     }
     if modifiers.command()
         && !modifiers.alt()
@@ -251,6 +288,16 @@ fn global_key_event(
             } else {
                 Message::SearchNext
             });
+        }
+        if !modifiers.shift() {
+            // Broadcast only: prose keeps ArrowUp/Down when the library is
+            // closed (update ignores these unless `library.open` is true).
+            if key == Key::Named(key::Named::ArrowUp) {
+                return Some(Message::LibrarySelectPrev);
+            }
+            if key == Key::Named(key::Named::ArrowDown) {
+                return Some(Message::LibrarySelectNext);
+            }
         }
     }
     None
@@ -423,6 +470,7 @@ impl State {
         let selected_node_id = (!active_doc_id.is_empty()).then(|| active_doc_id.clone());
         let settings_state = settings::SettingsUiState::new(&theme, &config, &paths);
         let loaded_font_paths = fonts::font_file_paths(&paths.fonts_dir());
+        let focus_mode = config.focus_mode_by_default || theme.ui.focus_mode;
         Self {
             paths,
             config,
@@ -453,6 +501,8 @@ impl State {
             pending_delete_id: None,
             settings: settings_state,
             loaded_font_paths,
+            focus_mode,
+            library: LibraryUiState::new(),
         }
     }
 
@@ -888,13 +938,18 @@ fn is_background_message(message: &Message) -> bool {
         | Message::SearchCaseToggled
         | Message::SearchNext
         | Message::SearchPrev
-        | Message::SearchResultClicked(_) => true,
+        | Message::SearchResultClicked(_)
+        | Message::ToggleFocusMode => true,
+        // NOTE: Library modal messages (`LibraryFilterChanged`, `Library*`,
+        // `ToggleLibrary`, `CloseLibrary`) are intentionally NOT here: this
+        // predicate blocks whenever *either* modal is open. Library messages
+        // guard on `state.library.open` in their own arms instead.
         _ => false,
     }
 }
 
 fn update(state: &mut State, message: Message) -> Task<Message> {
-    if state.settings.open && is_background_message(&message) {
+    if (state.settings.open || state.library.open) && is_background_message(&message) {
         return Task::none();
     }
     let indent = state.theme.typography.first_line_indent.clone();
@@ -979,32 +1034,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::OpenPicked(Some(path)) => {
-            state.notice = None;
-            // Flush the active document before reading the target from disk so
-            // reopening the current file cannot overwrite newer unsaved edits.
-            state.sync_current_view();
-            state.flush_autosave();
-            match recover_project(&path, &state.paths, &state.config)
-                .and_then(|outcome| {
-                    state.notice = recovery_notice(&outcome);
-                    load_project(&path)
-                })
-                .and_then(|(project, report)| {
-                    if report.twin_status != tuxcriba_storage::TwinStatus::Match {
-                        let note = format!("Plain-text twin was {:?}", report.twin_status);
-                        state.notice = Some(match state.notice.take() {
-                            Some(existing) => format!("{existing}; {note}"),
-                            None => note,
-                        });
-                    }
-                    load_into_state(state, project, path)
-                }) {
-                Ok(()) => {}
-                Err(e) => {
-                    ensure_autosave(state);
-                    state.notice = Some(e.to_string());
-                }
-            }
+            let _ = open_project_path(state, path);
         }
         Message::NewPicked(Some(path)) => {
             state.sync_current_view();
@@ -1367,15 +1397,24 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             return open_search(state);
         }
         Message::CloseSearch => {
+            // Esc ladder: Settings -> Library -> Find -> Focus mode.
             if state.settings.open {
                 state.settings.close();
                 return operation::focus(PROSE_EDITOR_ID);
             }
-            if !state.search_open {
-                return Task::none();
+            if state.library.open {
+                state.library.close();
+                return operation::focus(PROSE_EDITOR_ID);
             }
-            state.search_open = false;
-            return operation::focus(PROSE_EDITOR_ID);
+            if state.search_open {
+                state.search_open = false;
+                return operation::focus(PROSE_EDITOR_ID);
+            }
+            if state.focus_mode {
+                state.focus_mode = false;
+                return operation::focus(PROSE_EDITOR_ID);
+            }
+            return Task::none();
         }
         Message::SearchQueryChanged(query) => {
             state.search_query = query;
@@ -1419,10 +1458,24 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
 
         // ---- Panels ----
         Message::ToggleBinder => {
-            state.show_binder = !state.show_binder;
+            if state.focus_mode {
+                state.focus_mode = false;
+                state.show_binder = true;
+            } else {
+                state.show_binder = !state.show_binder;
+            }
         }
         Message::ToggleInspector => {
-            state.show_inspector = !state.show_inspector;
+            if state.focus_mode {
+                state.focus_mode = false;
+                state.show_inspector = true;
+            } else {
+                state.show_inspector = !state.show_inspector;
+            }
+        }
+        Message::ToggleFocusMode => {
+            state.focus_mode = !state.focus_mode;
+            return operation::focus(PROSE_EDITOR_ID);
         }
 
         // ---- Settings & theme editor (M5) ----
@@ -1452,6 +1505,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 &mut state.config,
                 &state.paths,
             );
+            if state.theme.ui.focus_mode {
+                state.focus_mode = true;
+            }
         }
         Message::ThemeNameInput(value) => state.settings.set_name_input(value),
         Message::ThemeModeSelected(mode) => state.settings.set_mode(mode, &mut state.theme),
@@ -1493,11 +1549,17 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             let _ = state
                 .settings
                 .revert_theme(&state.paths, &mut state.theme, &mut state.config);
+            if state.theme.ui.focus_mode {
+                state.focus_mode = true;
+            }
         }
         Message::ThemeDelete => {
             let _ = state
                 .settings
                 .delete_theme(&state.paths, &mut state.theme, &mut state.config);
+            if state.theme.ui.focus_mode {
+                state.focus_mode = true;
+            }
         }
         Message::FontTargetSelected(target) => {
             state.settings.set_font_target(target);
@@ -1552,6 +1614,15 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 .settings
                 .set_strip_indent_default(enabled, &mut state.config, &state.paths);
         }
+        Message::ThemeFocusModeToggled(enabled) => {
+            state.settings.set_focus_mode(enabled, &mut state.theme);
+            state.focus_mode = enabled;
+        }
+        Message::FocusModeDefaultToggled(enabled) => {
+            state
+                .settings
+                .set_focus_default(enabled, &mut state.config, &state.paths);
+        }
         Message::WritingToggleSet(field, enabled) => {
             state
                 .settings
@@ -1562,16 +1633,174 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 .settings
                 .set_quote_style(style, &mut state.config, &state.paths);
         }
+
+        // ---- Recent files library (M6) ----
+        Message::OpenLibrary => return open_library(state),
+        Message::CloseLibrary => {
+            state.library.close();
+            return operation::focus(PROSE_EDITOR_ID);
+        }
+        Message::ToggleLibrary => {
+            return if state.library.open {
+                state.library.close();
+                operation::focus(PROSE_EDITOR_ID)
+            } else {
+                open_library(state)
+            };
+        }
+        Message::LibraryFilterChanged(value) => {
+            if state.library.open {
+                state.library.set_filter(value);
+            }
+        }
+        Message::LibraryOpenIndex(index) => {
+            return open_library_entry(state, index);
+        }
+        Message::LibraryOpenSelected => {
+            if state.library.open {
+                if let Some(index) = state.library.selected_entry_index() {
+                    return open_library_entry(state, index);
+                }
+            }
+        }
+        Message::LibrarySelectPrev => {
+            if state.library.open {
+                state.library.move_selection(-1);
+            }
+        }
+        Message::LibrarySelectNext => {
+            if state.library.open {
+                state.library.move_selection(1);
+            }
+        }
+        Message::LibraryRemoveIndex(index) => {
+            if state.library.open {
+                match state
+                    .library
+                    .remove_entry_index(index, &state.paths.recent_file())
+                {
+                    Ok(title) => {
+                        state.library.status = Some(format!(
+                            "Forgot '{title}' from recent.json (manuscript file kept on disk)"
+                        ));
+                    }
+                    Err(e) => state.library.status = Some(e),
+                }
+            }
+        }
+        Message::LibraryOpenDialog => {
+            if state.library.open {
+                state.library.close();
+                state.library.status = None;
+                return pick_open();
+            }
+        }
+        Message::LibraryNewDialog => {
+            if state.library.open {
+                state.library.close();
+                state.library.status = None;
+                return pick_new_path();
+            }
+        }
     }
 
     Task::none()
 }
 
 fn open_settings(state: &mut State) -> Task<Message> {
+    state.library.close();
     state
         .settings
         .open_settings(&state.theme, &state.config, &state.paths);
     operation::focus(state.settings.initial_input_id())
+}
+
+fn open_library(state: &mut State) -> Task<Message> {
+    state.settings.close();
+    state.library.open_library(&state.paths.recent_file());
+    operation::focus(library::LIBRARY_FILTER_INPUT_ID)
+}
+
+/// Open a `.tux` manuscript path from the library, flushing the current
+/// project's autosave first. Never creates a missing file.
+fn open_library_entry(state: &mut State, index: usize) -> Task<Message> {
+    if !state.library.open {
+        return Task::none();
+    }
+    let Some(entry) = state.library.entries.get(index).cloned() else {
+        return Task::none();
+    };
+    state.library.select_entry_index(index);
+    let path = entry.path;
+    if !path.is_file() {
+        // Refresh missing badges from disk and surface a clear explanation.
+        // Do not flush/close the current manuscript or create any file.
+        state.library.refresh(&state.paths.recent_file());
+        state.library.status = Some(format!(
+            "File no longer exists at {} - nothing was opened or created. Use Remove to forget it.",
+            path.display()
+        ));
+        return Task::none();
+    }
+
+    match open_project_path(state, path) {
+        Ok(()) => {
+            state.library.close();
+            operation::focus(PROSE_EDITOR_ID)
+        }
+        Err(e) => {
+            state.library.status = Some(format!("Could not open manuscript: {e}"));
+            Task::none()
+        }
+    }
+}
+
+/// Shared safe project-open path used by Open... and the recent files library.
+/// Flushes pending edits to the current manuscript before loading from disk;
+/// on failure restarts autosave for the still-open current manuscript.
+fn open_project_path(state: &mut State, path: PathBuf) -> Result<(), String> {
+    state.notice = None;
+    // Flush the active document before reading the target from disk so
+    // reopening the current file cannot overwrite newer unsaved edits.
+    state.sync_current_view();
+    state.flush_autosave();
+    match recover_project(&path, &state.paths, &state.config)
+        .and_then(|outcome| {
+            state.notice = recovery_notice(&outcome);
+            load_project(&path)
+        })
+        .and_then(|(project, report)| {
+            if report.twin_status != tuxcriba_storage::TwinStatus::Match {
+                let note = format!("Plain-text twin was {:?}", report.twin_status);
+                state.notice = Some(match state.notice.take() {
+                    Some(existing) => format!("{existing}; {note}"),
+                    None => note,
+                });
+            }
+            load_into_state(state, project, path)
+        }) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            ensure_autosave(state);
+            let msg = e.to_string();
+            state.notice = Some(msg.clone());
+            Err(msg)
+        }
+    }
+}
+
+/// Active focus-mode line span (caret line plus selection anchor line), or
+/// `None` when focus mode is off.
+fn focus_active_range(state: &State) -> Option<(usize, usize)> {
+    if !state.focus_mode {
+        return None;
+    }
+    let cursor = state.editor.content().cursor();
+    let line = cursor.position.line;
+    let Some(sel) = cursor.selection else {
+        return Some((line, line));
+    };
+    Some((line.min(sel.line), line.max(sel.line)))
 }
 
 fn close_settings(state: &mut State) -> Task<Message> {
@@ -1959,7 +2188,9 @@ pub(crate) fn key_binding(
             Some('s') => return Some(text_editor::Binding::Custom(Message::Save)),
             Some('o') => return Some(text_editor::Binding::Custom(Message::Open)),
             Some('n') => return Some(text_editor::Binding::Custom(Message::New)),
-            Some('f') => return Some(text_editor::Binding::Custom(Message::OpenSearch)),
+            Some('f') if !press.modifiers.shift() => {
+                return Some(text_editor::Binding::Custom(Message::OpenSearch));
+            }
             _ => {}
         }
     }
@@ -1986,7 +2217,9 @@ pub(crate) fn panel_key_binding(
 ) -> Option<text_editor::Binding<Message>> {
     if press.modifiers.command() && !press.modifiers.alt() {
         match press.key.to_latin(press.physical_key) {
-            Some('f') => return Some(text_editor::Binding::Custom(Message::OpenSearch)),
+            Some('f') if !press.modifiers.shift() => {
+                return Some(text_editor::Binding::Custom(Message::OpenSearch));
+            }
             Some('s') => return Some(text_editor::Binding::Custom(Message::Save)),
             _ => {}
         }
@@ -2016,8 +2249,17 @@ fn view(state: &State) -> Element<'_, Message> {
     let column_width =
         (font_size * 0.55 * theme.typography.text_width_chars as f32).clamp(420.0, 1400.0);
 
+    let binder_visible = state.show_binder && !state.focus_mode;
+    let inspector_visible = state.show_inspector && !state.focus_mode;
     let mut toolbar_items: Vec<Element<'_, Message>> = vec![
         panels::toolbar_button("New", Some(Message::New), theme, ui_font, ui_size),
+        panels::toolbar_button(
+            "Library",
+            Some(Message::ToggleLibrary),
+            theme,
+            ui_font,
+            ui_size,
+        ),
         panels::toolbar_button("Open…", Some(Message::Open), theme, ui_font, ui_size),
         panels::toolbar_button("Save As…", Some(Message::SaveAs), theme, ui_font, ui_size),
         panels::toolbar_button("Save", Some(Message::Save), theme, ui_font, ui_size),
@@ -2054,7 +2296,7 @@ fn view(state: &State) -> Element<'_, Message> {
         panels::styled_toolbar_button(
             "Binder",
             Some(Message::ToggleBinder),
-            state.show_binder,
+            binder_visible,
             theme,
             ui_font,
             ui_size,
@@ -2070,7 +2312,15 @@ fn view(state: &State) -> Element<'_, Message> {
         panels::styled_toolbar_button(
             "Info",
             Some(Message::ToggleInspector),
-            state.show_inspector,
+            inspector_visible,
+            theme,
+            ui_font,
+            ui_size,
+        ),
+        panels::styled_toolbar_button(
+            "Focus",
+            Some(Message::ToggleFocusMode),
+            state.focus_mode,
             theme,
             ui_font,
             ui_size,
@@ -2084,11 +2334,6 @@ fn view(state: &State) -> Element<'_, Message> {
             ui_size,
         ),
         container(text("")).width(Fill).into(),
-        text(state.title.clone())
-            .font(ui_font)
-            .size(ui_size)
-            .style(text_color(colors.muted_text))
-            .into(),
     ];
     let toolbar = container(
         row(std::mem::take(&mut toolbar_items))
@@ -2099,7 +2344,7 @@ fn view(state: &State) -> Element<'_, Message> {
     .padding([8.0, pad])
     .style(surface_container(colors.surface, colors.border, 0.0));
 
-    let settings_open = state.settings.open;
+    let modal_open = state.settings.open || state.library.open;
     let prose_base = text_editor(state.editor.content())
         .id(PROSE_EDITOR_ID)
         .placeholder("Begin writing…")
@@ -2111,7 +2356,7 @@ fn view(state: &State) -> Element<'_, Message> {
         .height(Fill)
         .on_action(Message::Edit)
         .key_binding(move |press| {
-            if settings_open {
+            if modal_open {
                 None
             } else {
                 key_binding(press, &indent)
@@ -2139,6 +2384,7 @@ fn view(state: &State) -> Element<'_, Message> {
         highlight_query,
         state.case_sensitive,
         highlight_current,
+        focus_active_range(state),
         theme,
         prose_font,
     );
@@ -2163,7 +2409,7 @@ fn view(state: &State) -> Element<'_, Message> {
         .style(surface_container(colors.background, colors.border, 0.0));
 
     let mut center_children: Vec<Element<'_, Message>> = Vec::new();
-    if state.mode == EditorMode::Scrivenings {
+    if state.mode == EditorMode::Scrivenings && !state.focus_mode {
         let folder_scopes: Vec<(String, String)> = {
             let project = lock_project(&state.project);
             collect_folder_scopes(&project)
@@ -2224,13 +2470,13 @@ fn view(state: &State) -> Element<'_, Message> {
     center_children.push(editor_area.into());
 
     let mut main_items: Vec<Element<'_, Message>> = Vec::new();
-    if state.show_binder {
+    if binder_visible {
         main_items.push(panels::binder_view(state));
     } else {
         main_items.push(Space::new().into());
     }
     main_items.push(column(center_children).width(Fill).height(Fill).into());
-    if state.show_inspector {
+    if inspector_visible {
         main_items.push(panels::inspector_view(state));
     } else {
         main_items.push(Space::new().into());
@@ -2314,7 +2560,15 @@ fn view(state: &State) -> Element<'_, Message> {
                     format!("Scrivenings · {title}")
                 }
             };
-            let right = format!("{context}   ·   Theme: {}", theme.name);
+            let right = format!(
+                "{context}   ·   Theme: {}{}",
+                theme.name,
+                if state.focus_mode {
+                    "   ·   Focus"
+                } else {
+                    ""
+                }
+            );
             row![
                 text(left)
                     .font(ui_font)
@@ -2349,6 +2603,7 @@ fn view(state: &State) -> Element<'_, Message> {
         .height(Fill)
         .push_under(base_root)
         .push(settings_view::settings_overlay(state))
+        .push(library_view::library_overlay(state))
         .into()
 }
 
@@ -3308,8 +3563,8 @@ mod tests {
         let mut tree = new_view_tree(&state);
         assert_eq!(
             tree.children.len(),
-            2,
-            "root Stack must always have base_root and overlay child"
+            3,
+            "root Stack must always have base_root and two fixed modal overlays"
         );
         let prose_addrs0 = tree_state_addrs::<ProseWidgetState>(&tree);
         assert_eq!(prose_addrs0.len(), 1);
@@ -3327,7 +3582,7 @@ mod tests {
         let assert_prose_kept = |tree: &iced::advanced::widget::Tree, label: &str| {
             assert_eq!(
                 tree.children.len(),
-                2,
+                3,
                 "Stack child count changed ({label})"
             );
             assert_eq!(
@@ -3896,6 +4151,550 @@ mod tests {
         assert_eq!(state.settings.font_target, settings::FontTarget::Ui);
         let _ = update(&mut state, Message::FontFamilyPicked("serif".into()));
         assert_eq!(state.theme.typography.ui_font_family, "serif");
+
+        shutdown(&mut state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn focus_mode_startup_defaults_and_theme_activation() {
+        // 1. config.toml focus_mode_by_default = true starts in focus mode.
+        let (root, paths) = test_workspace("focus-config-default");
+        let mut cfg = AppConfig::load(&paths.config_file()).unwrap();
+        cfg.focus_mode_by_default = true;
+        cfg.save(&paths.config_file()).unwrap();
+        let mut state = init_state(paths.clone(), None).unwrap();
+        assert!(
+            state.focus_mode,
+            "config focus_mode_by_default must activate focus mode"
+        );
+        assert!(
+            !state.theme.ui.focus_mode,
+            "config flag must not mutate theme ui flag"
+        );
+        shutdown(&mut state);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2. User theme with [ui] focus_mode = true also starts in focus mode,
+        //    without touching bundled theme TOMLs.
+        let (root2, paths2) = test_workspace("focus-theme-default");
+        let mut custom_theme = ThemeRegistry::builtin().get_or_default("Ink").clone();
+        custom_theme.name = "Ink Focus Test".to_string();
+        custom_theme.ui.focus_mode = true;
+        custom_theme.save_to(&paths2.themes_dir()).unwrap();
+        let mut cfg2 = AppConfig::load(&paths2.config_file()).unwrap();
+        cfg2.theme = custom_theme.name.clone();
+        cfg2.save(&paths2.config_file()).unwrap();
+        let mut state2 = init_state(paths2, None).unwrap();
+        assert_eq!(state2.theme.name, "Ink Focus Test");
+        assert!(
+            state2.focus_mode,
+            "theme [ui] focus_mode=true must activate focus mode"
+        );
+        assert!(!state2.config.focus_mode_by_default);
+        shutdown(&mut state2);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn focus_mode_shortcuts_panels_esc_ladder_and_prose_preservation() {
+        let (root, paths) = test_workspace("focus-keys");
+        let mut state = init_state(paths, None).unwrap();
+        assert!(!state.focus_mode);
+
+        // Global shortcut mapping (Ctrl/Cmd+Shift+F -> focus toggle, Ctrl/Cmd+F -> Find).
+        let win = iced::window::Id::unique();
+        assert_eq!(
+            global_key_event(
+                global_key(
+                    Key::Character("f".into()),
+                    Modifiers::COMMAND | Modifiers::SHIFT
+                ),
+                iced::event::Status::Ignored,
+                win,
+            ),
+            Some(Message::ToggleFocusMode)
+        );
+        assert_eq!(
+            global_key_event(
+                global_key(Key::Character("f".into()), Modifiers::COMMAND),
+                iced::event::Status::Ignored,
+                win,
+            ),
+            Some(Message::OpenSearch)
+        );
+        assert_eq!(
+            global_key_event(
+                global_key(Key::Character("f".into()), Modifiers::SHIFT),
+                iced::event::Status::Ignored,
+                win,
+            ),
+            None
+        );
+        assert_eq!(
+            global_key_event(
+                global_key(Key::Character("l".into()), Modifiers::COMMAND),
+                iced::event::Status::Ignored,
+                win,
+            ),
+            Some(Message::ToggleLibrary)
+        );
+        assert_eq!(
+            global_key_event(
+                global_key(
+                    Key::Character("l".into()),
+                    Modifiers::COMMAND | Modifiers::SHIFT
+                ),
+                iced::event::Status::Ignored,
+                win,
+            ),
+            None
+        );
+
+        // key_binding / panel_key_binding never swallow Shift+F for OpenSearch.
+        let shift_f = press(
+            Key::Character("f".into()),
+            Key::Character("F".into()),
+            None,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+        );
+        assert_eq!(key_binding(shift_f.clone(), ""), None);
+        assert_eq!(panel_key_binding(shift_f), None);
+        let plain_f = press(
+            Key::Character("f".into()),
+            Key::Character("f".into()),
+            None,
+            Modifiers::COMMAND,
+        );
+        assert_eq!(
+            key_binding(plain_f.clone(), ""),
+            Some(text_editor::Binding::Custom(Message::OpenSearch))
+        );
+        assert_eq!(
+            panel_key_binding(plain_f),
+            Some(text_editor::Binding::Custom(Message::OpenSearch))
+        );
+
+        // Toggle focus on: prose text, undo stack, and widget Tree state survive.
+        type_str(&mut state, "line one");
+        let text_before = state.editor.text();
+        let can_undo_before = state.editor.can_undo();
+        let mut tree = new_view_tree(&state);
+        assert_eq!(tree.children.len(), 3);
+        let prose_addr = tree_state_addrs::<ProseWidgetState>(&tree)[0];
+        assert!(focus_tree_state_addr::<ProseWidgetState>(
+            &mut tree, prose_addr
+        ));
+
+        let _ = update(&mut state, Message::ToggleFocusMode);
+        assert!(state.focus_mode);
+        assert_eq!(state.editor.text(), text_before);
+        assert_eq!(state.editor.can_undo(), can_undo_before);
+        diff_view_tree(&mut tree, &state);
+        assert_eq!(tree.children.len(), 3);
+        assert_eq!(
+            tree_state_addrs::<ProseWidgetState>(&tree),
+            vec![prose_addr],
+            "focus mode toggle must not recreate prose widget state"
+        );
+        assert_eq!(
+            focused_tree_state_count::<ProseWidgetState>(&tree),
+            1,
+            "prose keeps focus when toggling focus mode in view tree"
+        );
+
+        // Editing and Undo still work inside focus mode.
+        type_str(&mut state, " more");
+        assert_eq!(state.editor.text(), format!("{text_before} more"));
+        // `type_str` inserts one character per action, so undo once per char.
+        for _ in 0.." more".chars().count() {
+            let _ = update(&mut state, Message::Undo);
+        }
+        assert_eq!(state.editor.text(), text_before);
+
+        // Stored panel flags survive focus mode; effective visibility hides them.
+        state.show_binder = true;
+        state.show_inspector = false;
+        assert!(state.focus_mode);
+        let binder_eff = state.show_binder && !state.focus_mode;
+        let inspector_eff = state.show_inspector && !state.focus_mode;
+        assert!(!binder_eff && !inspector_eff);
+        diff_view_tree(&mut tree, &state);
+        assert_eq!(
+            tree_state_addrs::<ProseWidgetState>(&tree),
+            vec![prose_addr]
+        );
+        state.show_binder = true;
+        state.show_inspector = false;
+
+        // Clicking Binder while in focus mode exits focus mode and opens binder.
+        let _ = update(&mut state, Message::ToggleBinder);
+        assert!(!state.focus_mode);
+        assert!(state.show_binder);
+
+        // Clicking Info while in focus mode exits focus mode and opens info.
+        state.show_inspector = false;
+        let _ = update(&mut state, Message::ToggleFocusMode);
+        assert!(state.focus_mode);
+        let _ = update(&mut state, Message::ToggleInspector);
+        assert!(!state.focus_mode);
+        assert!(state.show_inspector);
+
+        // Esc ladder steps: Library closes first, then Find, then Focus.
+        state.focus_mode = true;
+        state.search_open = true;
+        let _ = update(&mut state, Message::OpenLibrary);
+        assert!(state.library.open && !state.settings.open);
+        let _ = update(&mut state, Message::CloseSearch);
+        assert!(!state.library.open, "Esc 1 closes library");
+        assert!(state.search_open && state.focus_mode);
+        let _ = update(&mut state, Message::CloseSearch);
+        assert!(!state.search_open, "Esc 2 closes Find");
+        assert!(state.focus_mode);
+        let _ = update(&mut state, Message::CloseSearch);
+        assert!(!state.focus_mode, "Esc 3 exits focus mode");
+        let _ = update(&mut state, Message::CloseSearch);
+        assert!(
+            !state.focus_mode && !state.search_open && !state.library.open && !state.settings.open
+        );
+
+        // Settings branch of ladder: Settings -> Find -> Focus.
+        state.focus_mode = true;
+        state.search_open = true;
+        let _ = update(&mut state, Message::OpenSettings);
+        assert!(state.settings.open);
+        let _ = update(&mut state, Message::CloseSearch);
+        assert!(!state.settings.open && state.search_open && state.focus_mode);
+        let _ = update(&mut state, Message::CloseSearch);
+        assert!(!state.search_open && state.focus_mode);
+        let _ = update(&mut state, Message::CloseSearch);
+        assert!(!state.focus_mode);
+
+        // focus_active_range covers caret line and selection anchor line.
+        state.editor = EditorState::from_text("l0\nl1\nl2\nl3");
+        state.focus_mode = false;
+        assert_eq!(focus_active_range(&state), None);
+        state.focus_mode = true;
+        state
+            .editor
+            .move_caret(text_editor::Position { line: 2, column: 1 });
+        assert_eq!(focus_active_range(&state), Some((2, 2)));
+        state.editor.select_range(
+            text_editor::Position { line: 0, column: 0 },
+            text_editor::Position { line: 2, column: 2 },
+        );
+        assert_eq!(focus_active_range(&state), Some((0, 2)));
+
+        shutdown(&mut state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_focus_controls_persist_and_preview_live() {
+        let (root, paths) = test_workspace("focus-settings-ui");
+        let mut state = init_state(paths.clone(), None).unwrap();
+        let mut tree = new_view_tree(&state);
+        let prose_addr = tree_state_addrs::<ProseWidgetState>(&tree)[0];
+
+        let _ = update(&mut state, Message::OpenSettings);
+        assert!(state.settings.open);
+        let _ = update(
+            &mut state,
+            Message::ThemeSubTabSelected(settings::ThemeSubTab::Layout),
+        );
+        assert!(state.settings.config_hint.is_none());
+        let _ = update(
+            &mut state,
+            Message::ThemeSliderChanged(settings::ThemeSlider::FocusDim, 0.25),
+        );
+        assert!((state.theme.ui.focus_dim - 0.25).abs() < f32::EPSILON);
+        assert!((state.settings.draft.ui.focus_dim - 0.25).abs() < f32::EPSILON);
+
+        let _ = update(&mut state, Message::ThemeFocusModeToggled(true));
+        assert!(state.theme.ui.focus_mode && state.settings.draft.ui.focus_mode);
+        assert!(
+            state.focus_mode,
+            "settings theme focus checkbox previews live"
+        );
+
+        // Theme slider + focus preview keep prose widget state intact.
+        diff_view_tree(&mut tree, &state);
+        assert_eq!(tree.children.len(), 3);
+        assert_eq!(
+            tree_state_addrs::<ProseWidgetState>(&tree),
+            vec![prose_addr]
+        );
+
+        let _ = update(&mut state, Message::ThemeFocusModeToggled(false));
+        assert!(!state.focus_mode && !state.theme.ui.focus_mode);
+
+        // Config saves live without touching theme draft save state.
+        assert!(!state.config.focus_mode_by_default);
+        let _ = update(&mut state, Message::FocusModeDefaultToggled(true));
+        assert!(state.config.focus_mode_by_default);
+        assert!(
+            AppConfig::load(&paths.config_file())
+                .unwrap()
+                .focus_mode_by_default,
+            "FocusModeDefaultToggled must write config.toml immediately"
+        );
+        let _ = update(&mut state, Message::FocusModeDefaultToggled(false));
+        assert!(!state.config.focus_mode_by_default);
+        assert!(
+            !AppConfig::load(&paths.config_file())
+                .unwrap()
+                .focus_mode_by_default
+        );
+
+        // Ctrl+L while Settings is open switches to Library (closes Settings).
+        assert_eq!(
+            global_key_event(
+                global_key(Key::Character("l".into()), Modifiers::COMMAND),
+                iced::event::Status::Ignored,
+                iced::window::Id::unique(),
+            ),
+            Some(Message::ToggleLibrary)
+        );
+        let _ = update(&mut state, Message::ToggleLibrary);
+        assert!(state.library.open && !state.settings.open);
+
+        shutdown(&mut state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn library_modal_navigation_open_flush_missing_and_remove_safety() {
+        let (root, paths) = test_workspace("library-modal");
+        let mut state = init_state(paths.clone(), None).unwrap();
+        let alpha_tux = root.join("Untitled.tux");
+        assert!(alpha_tux.is_file());
+        type_str(&mut state, "alpha body");
+        let _ = update(&mut state, Message::Save);
+
+        // Create a second project file on disk and switch to it.
+        let beta_tux = root.join("Beta.tux");
+        let _ = update(&mut state, Message::NewPicked(Some(beta_tux.clone())));
+        assert_eq!(state.tux_path.as_deref(), Some(beta_tux.as_path()));
+        type_str(&mut state, "beta initial");
+        let _ = update(&mut state, Message::Save);
+
+        // Seed a missing-file entry in recent.json.
+        let ghost_tux = root.join("ghost.tux");
+        let ghost_txt = tuxcriba_storage::twin_path_for(&ghost_tux);
+        {
+            let mut recent = RecentFiles::load(&paths.recent_file()).unwrap();
+            recent
+                .record(&Project::new("Ghost Story"), &ghost_tux, 50)
+                .unwrap();
+            recent.save(&paths.recent_file()).unwrap();
+        }
+        assert!(!ghost_tux.exists());
+
+        // Open via Ctrl+L message; close via ToggleLibrary.
+        let mut tree = new_view_tree(&state);
+        let prose_addr = tree_state_addrs::<ProseWidgetState>(&tree)[0];
+        let _ = update(&mut state, Message::ToggleLibrary);
+        assert!(state.library.open);
+        diff_view_tree(&mut tree, &state);
+        assert_eq!(tree.children.len(), 3);
+        assert_eq!(
+            tree_state_addrs::<ProseWidgetState>(&tree),
+            vec![prose_addr],
+            "opening library must not recreate prose widget"
+        );
+        assert_eq!(
+            tree_state_addrs::<InputWidgetState>(&tree.children[2]).len(),
+            1,
+            "open library overlay has exactly one filter text_input"
+        );
+        let _ = update(&mut state, Message::LibraryFilterChanged("beta".into()));
+        diff_view_tree(&mut tree, &state);
+        assert_eq!(
+            tree_state_addrs::<ProseWidgetState>(&tree),
+            vec![prose_addr]
+        );
+        let _ = update(&mut state, Message::LibraryFilterChanged(String::new()));
+
+        // Entries: Ghost Story has missing badge; initial selection is non-missing.
+        assert_eq!(state.library.entries.len(), 3);
+        assert!(state
+            .library
+            .entries
+            .iter()
+            .any(|e| e.path == ghost_tux && e.missing));
+        let selected = state
+            .library
+            .selected_entry_index()
+            .expect("non-missing MRU entry selected on open");
+        assert!(
+            !state.library.entries[selected].missing,
+            "selected library entry should not be missing"
+        );
+
+        // Global Up/Down emit library selection messages, and update ignores
+        // them once library is closed (so prose cursor keys keep working).
+        assert_eq!(
+            global_key_event(
+                global_key(Key::Named(key::Named::ArrowDown), Modifiers::empty()),
+                iced::event::Status::Ignored,
+                iced::window::Id::unique(),
+            ),
+            Some(Message::LibrarySelectNext)
+        );
+        assert_eq!(
+            global_key_event(
+                global_key(Key::Named(key::Named::ArrowUp), Modifiers::empty()),
+                iced::event::Status::Ignored,
+                iced::window::Id::unique(),
+            ),
+            Some(Message::LibrarySelectPrev)
+        );
+
+        let sel_before = state.library.selected_entry_index();
+        let _ = update(&mut state, Message::LibrarySelectNext);
+        assert_ne!(state.library.selected_entry_index(), sel_before);
+        let _ = update(&mut state, Message::LibrarySelectNext);
+        let bottom = state.library.selected_entry_index();
+        let _ = update(&mut state, Message::LibrarySelectNext);
+        assert_eq!(
+            state.library.selected_entry_index(),
+            bottom,
+            "clamped at bottom"
+        );
+        for _ in 0..5 {
+            let _ = update(&mut state, Message::LibrarySelectPrev);
+        }
+        assert_eq!(
+            state.library.selected_entry_index(),
+            Some(0),
+            "clamped at top"
+        );
+
+        // Background messages are blocked while library modal is open.
+        let body_before = state.editor.text();
+        let focus_before = state.focus_mode;
+        for msg in [
+            Message::Typed('Z'),
+            Message::Undo,
+            Message::Save,
+            Message::OpenPicked(Some(alpha_tux.clone())),
+            Message::NewPicked(Some(root.join("blocked-new.tux"))),
+            Message::ToggleFocusMode,
+            Message::OpenSearch,
+            Message::ToggleBinder,
+        ] {
+            let _ = update(&mut state, msg);
+        }
+        assert_eq!(state.editor.text(), body_before);
+        assert_eq!(state.focus_mode, focus_before);
+        assert!(!state.search_open);
+        assert!(!root.join("blocked-new.tux").exists());
+        assert!(!ghost_tux.exists());
+
+        // Enter on selected entry opens it. Select Alpha and press Enter.
+        let alpha_idx = state
+            .library
+            .entries
+            .iter()
+            .position(|e| e.path.file_name() == alpha_tux.file_name())
+            .unwrap();
+        state.library.select_entry_index(alpha_idx);
+        let _ = update(&mut state, Message::LibraryOpenSelected);
+        assert!(!state.library.open, "opening a valid entry closes library");
+        assert_eq!(
+            state.tux_path.as_deref().and_then(|p| p.file_name()),
+            alpha_tux.file_name()
+        );
+
+        // Missing entry: never opens, never creates file, keeps current open.
+        let _ = update(&mut state, Message::ToggleLibrary);
+        assert!(state.library.open);
+        let ghost_idx = state
+            .library
+            .entries
+            .iter()
+            .position(|e| e.path == ghost_tux)
+            .unwrap();
+        let cur_tux_before = state.tux_path.clone();
+        let cur_body_before = state.editor.text();
+        let _ = update(&mut state, Message::LibraryOpenIndex(ghost_idx));
+        assert!(state.library.open, "library stays open on missing file");
+        assert_eq!(state.tux_path, cur_tux_before);
+        assert_eq!(state.editor.text(), cur_body_before);
+        assert!(!ghost_tux.exists(), "missing .tux must not be created");
+        assert!(!ghost_txt.exists(), "missing .txt twin must not be created");
+        assert!(state.library.status.is_some());
+        assert!(state.library.entries[ghost_idx].missing);
+
+        // Remove the REAL Beta entry from library: recent.json loses it, files stay.
+        let beta_idx = state
+            .library
+            .entries
+            .iter()
+            .position(|e| e.path.file_name() == beta_tux.file_name())
+            .unwrap();
+        let _ = update(&mut state, Message::LibraryRemoveIndex(beta_idx));
+        assert!(beta_tux.is_file(), "Remove must NEVER delete .tux");
+        assert!(
+            tuxcriba_storage::twin_path_for(&beta_tux).is_file(),
+            "Remove must NEVER delete .txt twin"
+        );
+        assert!(!state.library.entries.iter().any(|e| e.path == beta_tux));
+        let disk_recent = RecentFiles::load(&paths.recent_file()).unwrap();
+        assert!(!disk_recent.entries.iter().any(|e| e.path == beta_tux));
+        assert!(!disk_recent.entries.is_empty());
+
+        // Switch back to Beta via OpenPicked so we can prove library open flushes
+        // unsaved current edits before switching to Alpha.
+        let _ = update(&mut state, Message::CloseLibrary);
+        assert!(!state.library.open);
+        // Up/Down now ignored by library handler.
+        let _ = update(&mut state, Message::LibrarySelectPrev);
+        let _ = update(&mut state, Message::LibrarySelectNext);
+
+        let _ = update(&mut state, Message::OpenPicked(Some(beta_tux.clone())));
+        assert_eq!(state.tux_path.as_deref(), Some(beta_tux.as_path()));
+        type_str(&mut state, " FLUSH-ME-LATER");
+        // Confirm unsaved text is NOT yet on disk before library open:
+        let marker = "FLUSHED-BY-LIBRARY";
+        type_str(&mut state, marker);
+        let (before_proj, _) = load_project(&beta_tux).unwrap();
+        let before_saved = before_proj.documents().next().unwrap().body.clone();
+        assert!(
+            !before_saved.contains(marker),
+            "marker must still be unsaved in memory before library open (autosave disabled)"
+        );
+
+        let _ = update(&mut state, Message::ToggleLibrary);
+        assert!(state.library.open);
+        let alpha_idx2 = state
+            .library
+            .entries
+            .iter()
+            .position(|e| e.path.file_name() == alpha_tux.file_name())
+            .unwrap();
+        let _ = update(&mut state, Message::LibraryOpenIndex(alpha_idx2));
+        assert!(!state.library.open);
+        assert_eq!(
+            state.tux_path.as_deref().and_then(|p| p.file_name()),
+            alpha_tux.file_name()
+        );
+        assert!(
+            state.autosave.is_some(),
+            "autosave running for new manuscript"
+        );
+
+        let (after_proj, report) = load_project(&beta_tux).unwrap();
+        let after_body = &after_proj.documents().next().unwrap().body;
+        assert!(
+            after_body.contains(marker),
+            "opening another manuscript from library must flush unsaved edits first"
+        );
+        assert_eq!(report.twin_status, TwinStatus::Match);
+        let twin_text =
+            std::fs::read_to_string(tuxcriba_storage::twin_path_for(&beta_tux)).unwrap();
+        assert!(twin_text.contains(marker));
+        assert!(alpha_tux.exists() && beta_tux.exists());
 
         shutdown(&mut state);
         let _ = std::fs::remove_dir_all(root);

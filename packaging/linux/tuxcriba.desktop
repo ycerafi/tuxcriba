@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Tuxcriba
+GenericName=Manuscript Editor
+Comment=Distraction-free manuscript editor
+Exec=tuxcriba %F
+TryExec=tuxcriba
+Icon=tuxcriba
+Terminal=false
+Categories=Office;WordProcessor;Utility;
+MimeType=application/x-tuxcriba;
+Keywords=writing;editor;manuscript;novel;focus;
+StartupNotify=false

@@ -364,7 +364,7 @@ pub(crate) fn inspector_view(state: &State) -> Element<'_, Message> {
     let colors = theme.colors.clone();
     let ui_font = super::font_from_family(&theme.typography.ui_font_family);
     let ui_size = theme.typography.ui_font_size;
-    let settings_open = state.settings.open;
+    let modal_open = state.settings.open || state.library.open;
 
     let data = {
         let project = state.project.lock().unwrap_or_else(|e| e.into_inner());
@@ -475,7 +475,7 @@ pub(crate) fn inspector_view(state: &State) -> Element<'_, Message> {
                         .padding([5.0, 7.0])
                         .on_action(Message::SynopsisEdited)
                         .key_binding(move |press| {
-                            if settings_open {
+                            if modal_open {
                                 None
                             } else {
                                 panel_key_binding(press)
