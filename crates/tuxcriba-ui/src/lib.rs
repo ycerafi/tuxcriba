@@ -45,9 +45,7 @@ use tuxcriba_theme::{Theme, ThemeRegistry};
 use editor::EditorState;
 use highlight::{format_match, SearchHighlightSettings, SearchHighlighter};
 use library::LibraryUiState;
-use panels::{
-    collect_folder_scopes, display_title, NODE_TITLE_INPUT_ID, PROSE_EDITOR_ID, SEARCH_INPUT_ID,
-};
+use panels::{display_title, NODE_TITLE_INPUT_ID, PROSE_EDITOR_ID, SEARCH_INPUT_ID};
 use style::{editor_style, font_from_family, iced_theme, surface_container, text_color};
 
 const STATUS_TICK: Duration = Duration::from_millis(400);
@@ -94,8 +92,6 @@ pub enum Message {
     CancelDeleteNode,
     // Metadata
     RenameNodeTitle(String),
-    NodeStatusChanged(String),
-    NodeLabelChanged(String),
     SynopsisEdited(text_editor::Action),
     // Mode & scope
     SetEditorMode(EditorMode),
@@ -1189,8 +1185,6 @@ fn is_background_message(message: &Message) -> bool {
         | Message::ConfirmDeleteNode
         | Message::CancelDeleteNode
         | Message::RenameNodeTitle(_)
-        | Message::NodeStatusChanged(_)
-        | Message::NodeLabelChanged(_)
         | Message::SelectNode(_)
         | Message::ToggleNodeCollapsed(_)
         | Message::SetEditorMode(_)
@@ -1232,6 +1226,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
 
     match message {
         Message::Edit(action) => {
+            if state.mode == EditorMode::Scrivenings {
+                return Task::none();
+            }
             if action.is_edit() {
                 let action = match action {
                     text_editor::Action::Edit(text_editor::Edit::Paste(content)) => {
@@ -1246,6 +1243,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::Typed(typed) => {
+            if state.mode == EditorMode::Scrivenings {
+                return Task::none();
+            }
             let (before, after) = state.editor.line_context();
             let actions = if state.editor.has_selection() {
                 editor::plain_insert(typed)
@@ -1255,6 +1255,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.apply_prose_actions(actions);
         }
         Message::SmartEnter => {
+            if state.mode == EditorMode::Scrivenings {
+                return Task::none();
+            }
             let (before, _) = state.editor.line_context();
             let actions = if state.editor.has_selection() {
                 vec![text_editor::Action::Edit(text_editor::Edit::Enter)]
@@ -1264,14 +1267,23 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.apply_prose_actions(actions);
         }
         Message::IndentTab => {
+            if state.mode == EditorMode::Scrivenings {
+                return Task::none();
+            }
             state.apply_tab_indent(false);
             return Task::none();
         }
         Message::OutdentTab => {
+            if state.mode == EditorMode::Scrivenings {
+                return Task::none();
+            }
             state.apply_tab_indent(true);
             return Task::none();
         }
         Message::SmartBackspace => {
+            if state.mode == EditorMode::Scrivenings {
+                return Task::none();
+            }
             let (before, _) = state.editor.line_context();
             let actions = if state.editor.has_selection() {
                 vec![text_editor::Action::Edit(text_editor::Edit::Backspace)]
@@ -1403,21 +1415,14 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                     state.refresh_search_if_open();
                 }
                 EditorMode::Scrivenings => {
-                    if state.scrivening.span_for_doc(&id).is_some() {
-                        if let Some(span) = state.scrivening.span_for_doc(&id) {
-                            let start = span.start;
-                            let text = state.scrivening.text.clone();
-                            let pos = byte_offset_to_position(&text, start);
-                            state.editor.move_caret(editor_pos(pos));
-                        }
-                        state.refresh_counts();
-                        state.refresh_search_if_open();
-                    } else {
-                        state.scope = ScriveningScope::Manuscript;
-                        state.rebuild_scrivening(Some(&id), None);
-                        state.refresh_counts();
-                        state.refresh_search_if_open();
-                    }
+                    // M8: All is a read-only combined view; selecting a chapter opens it for editing.
+                    state.mode = EditorMode::Scene;
+                    state.editor = EditorState::from_text(&body);
+                    state
+                        .editor
+                        .move_caret(text_editor::Position { line: 0, column: 0 });
+                    state.refresh_counts();
+                    state.refresh_search_if_open();
                 }
             }
             return operation::focus(PROSE_EDITOR_ID);
@@ -1596,48 +1601,6 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::NodeStatusChanged(value) => {
-            let target = inspector_target(state);
-            if let Some(id) = target {
-                let mut changed = false;
-                {
-                    let mut project = lock_project(&state.project);
-                    if let Some(doc) = project.document_mut(&id) {
-                        if doc.status != value {
-                            doc.status = value;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        project.touch();
-                    }
-                }
-                if changed {
-                    state.mark_dirty();
-                }
-            }
-        }
-        Message::NodeLabelChanged(value) => {
-            let target = inspector_target(state);
-            if let Some(id) = target {
-                let mut changed = false;
-                {
-                    let mut project = lock_project(&state.project);
-                    if let Some(doc) = project.document_mut(&id) {
-                        if doc.label != value {
-                            doc.label = value;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        project.touch();
-                    }
-                }
-                if changed {
-                    state.mark_dirty();
-                }
-            }
-        }
         Message::SynopsisEdited(action) => {
             let is_edit = action.is_edit();
             state.synopsis.perform(action);
@@ -1671,7 +1634,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.mode != mode {
                 match mode {
                     EditorMode::Scene => switch_to_scene_mode(state),
-                    EditorMode::Scrivenings => switch_to_scrivenings_mode(state, None),
+                    EditorMode::Scrivenings => {
+                        switch_to_scrivenings_mode(state, Some(ScriveningScope::Manuscript))
+                    }
                 }
             }
             return operation::focus(PROSE_EDITOR_ID);
@@ -1760,10 +1725,16 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::ReplaceTextChanged(value) => state.replace_text = value,
         Message::ReplaceCurrent => {
+            if state.mode == EditorMode::Scrivenings {
+                return Task::none();
+            }
             replace_current(state);
             return Task::none();
         }
         Message::ReplaceAll => {
+            if state.mode == EditorMode::Scrivenings {
+                return Task::none();
+            }
             replace_all(state);
             return Task::none();
         }
@@ -2888,7 +2859,7 @@ fn view(state: &State) -> Element<'_, Message> {
             ui_size,
         ),
         panels::styled_toolbar_button(
-            "Scrivenings",
+            "All",
             Some(Message::SetEditorMode(EditorMode::Scrivenings)),
             state.mode == EditorMode::Scrivenings,
             theme,
@@ -3020,57 +2991,17 @@ fn view(state: &State) -> Element<'_, Message> {
 
     let mut center_children: Vec<Element<'_, Message>> = Vec::new();
     if state.mode == EditorMode::Scrivenings && !state.focus_mode {
-        let folder_scopes: Vec<(String, String)> = {
-            let project = lock_project(&state.project);
-            collect_folder_scopes(&project)
-                .into_iter()
-                .filter(|(id, _)| {
-                    !project
-                        .documents_in_scope(&ScriveningScope::Folder(id.clone()))
-                        .is_empty()
-                })
-                .collect()
-        };
-        let mut scope_row_items: Vec<Element<'_, Message>> = vec![
-            text("Scope:")
-                .font(ui_font)
-                .size(ui_size - 1.0)
-                .style(text_color(colors.muted_text))
-                .into(),
-            panels::styled_toolbar_button(
-                "Manuscript",
-                Some(Message::SetScriveningScope(ScriveningScope::Manuscript)),
-                state.scope == ScriveningScope::Manuscript,
-                theme,
-                ui_font,
-                ui_size - 1.0,
-            ),
-        ];
-        for (fid, title) in folder_scopes {
-            let short = if title.chars().count() > 18 {
-                let mut s: String = title.chars().take(17).collect();
-                s.push_str("...");
-                s
-            } else {
-                title
-            };
-            scope_row_items.push(panels::styled_toolbar_button(
-                short,
-                Some(Message::SetScriveningScope(ScriveningScope::Folder(
-                    fid.clone(),
-                ))),
-                state.scope == ScriveningScope::Folder(fid),
-                theme,
-                ui_font,
-                ui_size - 1.0,
-            ));
-        }
         center_children.push(
-            container(row(scope_row_items).spacing(6).align_y(Center))
-                .width(Fill)
-                .padding([4.0, pad])
-                .style(surface_container(colors.surface, colors.border, 0.0))
-                .into(),
+            container(
+                text("All chapters (read-only)")
+                    .font(ui_font)
+                    .size(ui_size - 1.0)
+                    .style(text_color(colors.muted_text)),
+            )
+            .width(Fill)
+            .padding([4.0, pad])
+            .style(surface_container(colors.surface, colors.border, 0.0))
+            .into(),
         );
     } else {
         center_children.push(Space::new().into());
@@ -3166,7 +3097,7 @@ fn view(state: &State) -> Element<'_, Message> {
                         .as_deref()
                         .and_then(|id| project.document(id))
                         .map(|d| display_title(&d.title))
-                        .unwrap_or_else(|| "Scene".to_string());
+                        .unwrap_or_else(|| "Chapter".to_string());
                     format!("Scrivenings - {title}")
                 }
             };
@@ -3655,8 +3586,6 @@ mod tests {
 
         type_str(&mut state, "Prose stays untouched.");
         let _ = update(&mut state, Message::RenameNodeTitle("Opening".into()));
-        let _ = update(&mut state, Message::NodeStatusChanged("Revised".into()));
-        let _ = update(&mut state, Message::NodeLabelChanged("Chapter 1".into()));
         for c in "A synopsis".chars() {
             let _ = update(
                 &mut state,
@@ -3678,7 +3607,6 @@ mod tests {
         assert!(matches!(state.save_state, SaveState::Saved(_)));
         let save_state_before = state.save_state.clone();
         let modified_before = lock_project(&state.project).modified.clone();
-        let _ = update(&mut state, Message::NodeStatusChanged("Revised".into()));
         assert_eq!(state.save_state, save_state_before);
         assert_eq!(lock_project(&state.project).modified, modified_before);
 
@@ -3721,8 +3649,7 @@ mod tests {
         );
         let doc = loaded.document(&scene_id).unwrap();
         assert_eq!(doc.title, "Opening");
-        assert_eq!(doc.status, "Revised");
-        assert_eq!(doc.label, "Chapter 1");
+        // M8: Inspector drops Status/Label.
         assert_eq!(doc.synopsis, "A synopsis");
         assert_eq!(doc.body, "Prose stays untouched.");
 
@@ -3731,99 +3658,35 @@ mod tests {
     }
 
     #[test]
-    fn scrivenings_clean_edits_and_protected_separators() {
-        let (root, paths) = test_workspace("scrivenings");
+    fn all_mode_is_read_only_combined_view() {
+        let (root, paths) = test_workspace("all-mode");
         let mut state = init_state(paths, None).unwrap();
         let a_id = state.active_doc_id.clone();
         type_str(&mut state, "Alpha line");
-
         let _ = update(&mut state, Message::NewScene);
         let b_id = state.active_doc_id.clone();
         type_str(&mut state, "Beta line");
-
-        let _ = update(&mut state, Message::NewScene);
-        let c_id = state.active_doc_id.clone();
-        type_str(&mut state, "Gamma line");
-
         let _ = update(&mut state, Message::SetEditorMode(EditorMode::Scrivenings));
         assert_eq!(state.mode, EditorMode::Scrivenings);
-        assert_eq!(state.scrivening.text, state.editor.text());
-        assert!(state
-            .scrivening
-            .text
-            .contains("Alpha line\n\n***\n\nBeta line"));
-
-        // Clicking a scene in Scrivenings keeps scrivenings mode and moves caret.
-        let _ = update(&mut state, Message::SelectNode(b_id.clone()));
-        assert_eq!(state.mode, EditorMode::Scrivenings);
-        assert_eq!(state.active_doc_id, b_id);
-
-        // Clean smart-typography edit updates only scene B.
-        type_str(&mut state, "--");
-        assert_eq!(doc_body(&state, &b_id), "—Beta line");
-        assert_eq!(doc_body(&state, &a_id), "Alpha line");
-        assert_eq!(doc_body(&state, &c_id), "Gamma line");
-        assert_eq!(state.scrivening.text, state.editor.text());
-
-        // Undo / redo propagate to project bodies ("--" is two typed keystrokes:
-        // "-" then smart transform to "—", so two undo steps revert both).
-        let _ = update(&mut state, Message::Undo);
-        assert_eq!(doc_body(&state, &b_id), "-Beta line");
-        assert_eq!(state.scrivening.text, state.editor.text());
-        let _ = update(&mut state, Message::Undo);
-        assert_eq!(doc_body(&state, &b_id), "Beta line");
-        assert_eq!(state.scrivening.text, state.editor.text());
-        let _ = update(&mut state, Message::Redo);
-        assert_eq!(doc_body(&state, &b_id), "-Beta line");
-        let _ = update(&mut state, Message::Redo);
-        assert_eq!(doc_body(&state, &b_id), "—Beta line");
-
-        // Enter with indent at end of scene B stays in scene B.
-        let b_span_end = state.scrivening.span_for_doc(&b_id).unwrap().end;
-        let b_pos = byte_offset_to_position(&state.scrivening.text, b_span_end);
-        state.editor.move_caret(editor_pos(b_pos));
-        let _ = update(&mut state, Message::SmartEnter);
-        let b_after = doc_body(&state, &b_id);
-        assert!(b_after.starts_with("—Beta line\n"), "b_after: {b_after:?}");
-        assert!(
-            b_after.len() > "—Beta line\n".len(),
-            "indent added: {b_after:?}"
-        );
-        assert_eq!(doc_body(&state, &a_id), "Alpha line");
-        assert_eq!(state.scrivening.text, state.editor.text());
-
-        // Rejected separator edit: caret inside the "***" marker, press Backspace.
-        let before_bodies = all_bodies(&state);
-        let before_editor = state.editor.text();
-        let sep0_start = state.scrivening.spans[0].end;
-        let star_pos = byte_offset_to_position(&state.scrivening.text, sep0_start + 3);
-        state.editor.move_caret(editor_pos(star_pos));
+        assert!(state.scrivening.text.contains("Alpha line"));
+        assert!(state.scrivening.text.contains("Beta line"));
+        let before_a = doc_body(&state, &a_id);
+        let before_b = doc_body(&state, &b_id);
+        let before_text = state.editor.text();
+        // M8: All is read-only. Edits/replacements must not change scene bodies.
         let _ = update(
             &mut state,
-            Message::Edit(text_editor::Action::Edit(text_editor::Edit::Backspace)),
+            Message::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('X'))),
         );
-        assert_eq!(state.editor.text(), before_editor);
-        assert_eq!(all_bodies(&state), before_bodies);
-        assert_eq!(state.notice.as_deref(), Some(SEPARATOR_NOTICE));
-        assert_eq!(state.scrivening.text, state.editor.text());
-
-        // Rejected cross-scene selection paste: Undo must revert the Enter edit,
-        // proving the rejected paste did not push an undo entry.
-        let s0 = state.scrivening.spans[0].clone();
-        let s1 = state.scrivening.spans[1].clone();
-        let sel_start = byte_offset_to_position(&state.scrivening.text, s0.end.saturating_sub(2));
-        let sel_end = byte_offset_to_position(&state.scrivening.text, s1.start + 2);
-        state
-            .editor
-            .select_range(editor_pos(sel_start), editor_pos(sel_end));
-        let _ = update(&mut state, Message::Typed('x'));
-        assert_eq!(state.editor.text(), before_editor);
-        assert_eq!(all_bodies(&state), before_bodies);
-
-        let _ = update(&mut state, Message::Undo);
-        assert_eq!(doc_body(&state, &b_id), "—Beta line");
-        assert_eq!(state.scrivening.text, state.editor.text());
-
+        let _ = update(&mut state, Message::SmartEnter);
+        let _ = update(&mut state, Message::SmartBackspace);
+        let _ = update(&mut state, Message::Typed('Z'));
+        let _ = update(&mut state, Message::ReplaceTextChanged("X".into()));
+        let _ = update(&mut state, Message::ReplaceCurrent);
+        let _ = update(&mut state, Message::ReplaceAll);
+        assert_eq!(doc_body(&state, &a_id), before_a);
+        assert_eq!(doc_body(&state, &b_id), before_b);
+        assert_eq!(state.editor.text(), before_text);
         shutdown(&mut state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -4232,10 +4095,7 @@ mod tests {
             ("toggle binder back", Message::ToggleBinder),
             ("toggle inspector", Message::ToggleInspector),
             ("toggle inspector back", Message::ToggleInspector),
-            (
-                "scrivenings mode",
-                Message::SetEditorMode(EditorMode::Scrivenings),
-            ),
+            ("all mode", Message::SetEditorMode(EditorMode::Scrivenings)),
             ("scene mode", Message::SetEditorMode(EditorMode::Scene)),
         ] {
             let _ = update(&mut state, msg);
@@ -4264,11 +4124,12 @@ mod tests {
         let _ = update(&mut state, Message::CloseSearch);
         diff_view_tree(&mut tree, &state);
         let without_search = tree_state_addrs::<InputWidgetState>(&tree);
-        assert_eq!(without_search.len(), 3); // Title, Status, Label (synopsis is a text_editor)
+        // M8: Inspector no longer has Status/Label inputs, only Title remains.
+        assert_eq!(without_search.len(), 1);
         let _ = update(&mut state, Message::OpenSearch);
         diff_view_tree(&mut tree, &state);
         let with_search = tree_state_addrs::<InputWidgetState>(&tree);
-        assert_eq!(with_search.len(), 4);
+        assert_eq!(with_search.len(), 2);
         let search_addr = *with_search
             .iter()
             .find(|a| !without_search.contains(a))
@@ -4336,10 +4197,11 @@ mod tests {
             &mut tree, prose_addr
         ));
         let base_input_addrs = tree_state_addrs::<InputWidgetState>(&tree.children[0]);
+        // M8: Inspector no longer has Status/Label inputs, only Title remains.
         assert_eq!(
             base_input_addrs.len(),
-            3,
-            "closed Space overlay must add zero text_inputs (3 base inputs)"
+            1,
+            "closed Space overlay must add zero text_inputs (1 base input)"
         );
 
         let assert_prose_kept = |tree: &iced::advanced::widget::Tree, label: &str| {
@@ -4668,8 +4530,6 @@ mod tests {
             Message::NewScene,
             Message::NewFolder,
             Message::RenameNodeTitle("Blocked rename".into()),
-            Message::NodeStatusChanged("Done".into()),
-            Message::NodeLabelChanged("Blocked label".into()),
             Message::SelectNode("nonexistent-node".into()),
             Message::ToggleBinder,
             Message::ToggleInspector,
@@ -5905,61 +5765,16 @@ mod tests {
         let _ = update(&mut state, Message::Undo);
         assert_eq!(state.editor.text(), "cat dog cat CAT");
 
-        // Scrivenings scope: separators never match or change; multi-scene
-        // Replace All undoes and redoes in exactly one step per scene body set.
-        if state.case_sensitive {
-            let _ = update(&mut state, Message::SearchCaseToggled);
-        }
-        assert!(!state.case_sensitive);
+        // M8: All mode is read-only, so replace is blocked there.
         let _ = update(&mut state, Message::SetEditorMode(EditorMode::Scrivenings));
-        let sep = tuxcriba_core::SCRIVENING_SEPARATOR;
-
-        let text_before_stars = state.editor.text();
-        let _ = update(&mut state, Message::SearchQueryChanged("***".into()));
-        let _ = update(&mut state, Message::ReplaceTextChanged("XXX".into()));
-        let _ = update(&mut state, Message::ReplaceAll);
-        assert_eq!(state.editor.text(), text_before_stars);
-        assert!(state.editor.text().contains(sep));
-
-        let before_bodies = all_bodies(&state);
         let before_text = state.editor.text();
+        let before_bodies = all_bodies(&state);
         let _ = update(&mut state, Message::SearchQueryChanged("cat".into()));
         let _ = update(&mut state, Message::ReplaceTextChanged("owl".into()));
+        let _ = update(&mut state, Message::ReplaceCurrent);
         let _ = update(&mut state, Message::ReplaceAll);
-        assert_eq!(state.notice.as_deref(), Some("Replaced 4 occurrence(s)"));
-        assert_eq!(state.mode, EditorMode::Scrivenings);
-        assert_eq!(state.scrivening.text, state.editor.text());
-        assert_eq!(doc_body(&state, &a_id), "owl dog owl owl");
-        assert_eq!(doc_body(&state, &b_id), "owl and bird");
-        assert!(state.editor.text().contains(sep));
-
-        let _ = update(&mut state, Message::Undo);
-        assert_eq!(all_bodies(&state), before_bodies);
         assert_eq!(state.editor.text(), before_text);
-        assert_eq!(state.scrivening.text, state.editor.text());
-
-        let _ = update(&mut state, Message::Redo);
-        assert_eq!(doc_body(&state, &a_id), "owl dog owl owl");
-        assert_eq!(doc_body(&state, &b_id), "owl and bird");
-        assert!(state.editor.text().contains(sep));
-
-        // Normal typing followed by Replace All still undoes cleanly in 2 steps.
-        state
-            .editor
-            .move_caret(text_editor::Position { line: 0, column: 2 });
-        let _ = update(
-            &mut state,
-            Message::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('!'))),
-        );
-        let after_bang = all_bodies(&state);
-        let _ = update(&mut state, Message::SearchQueryChanged("bird".into()));
-        let _ = update(&mut state, Message::ReplaceTextChanged("finch".into()));
-        let _ = update(&mut state, Message::ReplaceAll);
-        assert_eq!(doc_body(&state, &b_id), "owl and finch");
-        let _ = update(&mut state, Message::Undo);
-        assert_eq!(all_bodies(&state), after_bang);
-        let _ = update(&mut state, Message::Undo);
-        assert_eq!(doc_body(&state, &a_id), "owl dog owl owl");
+        assert_eq!(all_bodies(&state), before_bodies);
 
         shutdown(&mut state);
         let _ = std::fs::remove_dir_all(root);
@@ -6016,7 +5831,7 @@ mod tests {
         let _ = update(&mut state, Message::Undo);
         assert_eq!(state.editor.text(), "   one\n   two\nthree");
 
-        // Scrivenings: indentation never touches separator lines and undo is one step.
+        // M8: All mode is read-only, so indentation is blocked there.
         reset_to_unsaved_project(&mut state);
         type_str(&mut state, "alpha\nbeta");
         let _ = update(&mut state, Message::NewScene);
@@ -6029,20 +5844,7 @@ mod tests {
             text_editor::Position { line: 5, column: 5 },
         );
         let _ = update(&mut state, Message::IndentTab);
-        let after_text = state.editor.text();
-        assert_eq!(
-            doc_body(&state, &state.scrivening.spans[0].doc_id),
-            "   alpha\n   beta"
-        );
-        let bodies_after = all_bodies(&state);
-        assert_eq!(bodies_after[1].1, "   gamma");
-        assert!(after_text.contains(tuxcriba_core::SCRIVENING_SEPARATOR));
-        assert_eq!(
-            state.scrivening.spans.len(),
-            2,
-            "span count unchanged by indentation"
-        );
-        let _ = update(&mut state, Message::Undo);
+        let _ = update(&mut state, Message::OutdentTab);
         assert_eq!(all_bodies(&state), bodies_before);
         assert_eq!(state.editor.text(), before_scriv);
 

@@ -128,7 +128,7 @@ pub struct Project {
 }
 
 impl Project {
-    /// Create a new project with a single empty scene.
+    /// Create a new project with a single empty chapter.
     pub fn new(title: impl Into<String>) -> Self {
         let now = now_rfc3339();
         Self {
@@ -138,13 +138,36 @@ impl Project {
             author: String::new(),
             created: now.clone(),
             modified: now,
-            binder: vec![BinderNode::Document(DocumentNode::new("Scene 1", ""))],
+            binder: vec![BinderNode::Document(DocumentNode::new("Chapter 1", ""))],
             settings: ProjectSettings::default(),
         }
     }
 
     pub fn touch(&mut self) {
         self.modified = now_rfc3339();
+    }
+
+    /// Flatten binder into a chapters-only list (root-level Document nodes).
+    ///
+    /// M8: the binder is chapters-only. Existing projects that contain folders
+    /// or nested documents are normalized by collecting documents in binder
+    /// order and dropping folder containers. If the binder becomes empty, a
+    /// single empty "Chapter 1" is created.
+    pub fn normalize_chapters_only(&mut self) {
+        let mut docs: Vec<DocumentNode> = Vec::new();
+        fn collect(nodes: Vec<BinderNode>, out: &mut Vec<DocumentNode>) {
+            for node in nodes {
+                match node {
+                    BinderNode::Document(doc) => out.push(doc),
+                    BinderNode::Folder(folder) => collect(folder.children, out),
+                }
+            }
+        }
+        collect(std::mem::take(&mut self.binder), &mut docs);
+        if docs.is_empty() {
+            docs.push(DocumentNode::new("Chapter 1", ""));
+        }
+        self.binder = docs.into_iter().map(BinderNode::Document).collect();
     }
 
     /// Depth-first iteration over every scene in binder order.
@@ -197,27 +220,17 @@ impl Project {
     }
 
     /// Compile the binder into a single clean plain-text manuscript.
+    ///
+    /// M8: prose-only export/twin. Folder titles and scene separators are
+    /// intentionally ignored; only document prose bodies are emitted, separated
+    /// by a single blank line.
     pub fn compile_plain_text(&self, options: &PlainTextOptions) -> String {
-        #[derive(PartialEq, Eq)]
-        enum BlockKind {
-            Heading,
-            Document,
-        }
-        struct Block {
-            kind: BlockKind,
-            text: String,
-        }
+        let mut blocks: Vec<String> = Vec::new();
 
-        fn collect(nodes: &[BinderNode], options: &PlainTextOptions, blocks: &mut Vec<Block>) {
+        fn collect(nodes: &[BinderNode], options: &PlainTextOptions, blocks: &mut Vec<String>) {
             for node in nodes {
                 match node {
                     BinderNode::Folder(folder) => {
-                        if options.include_folder_titles && !folder.title.trim().is_empty() {
-                            blocks.push(Block {
-                                kind: BlockKind::Heading,
-                                text: folder.title.trim().to_string(),
-                            });
-                        }
                         collect(&folder.children, options, blocks);
                     }
                     BinderNode::Document(doc) => {
@@ -231,33 +244,17 @@ impl Project {
                         } else {
                             body.to_string()
                         };
-                        blocks.push(Block {
-                            kind: BlockKind::Document,
-                            text,
-                        });
+                        if !text.is_empty() {
+                            blocks.push(text);
+                        }
                     }
                 }
             }
         }
 
-        let mut blocks = Vec::new();
         collect(&self.binder, options, &mut blocks);
-        blocks.retain(|b| !b.text.is_empty());
 
-        let mut output = String::new();
-        for (i, block) in blocks.iter().enumerate() {
-            if i > 0 {
-                output.push_str("\n\n");
-                if !options.scene_separator.is_empty()
-                    && block.kind == BlockKind::Document
-                    && blocks[i - 1].kind == BlockKind::Document
-                {
-                    output.push_str(options.scene_separator.trim());
-                    output.push_str("\n\n");
-                }
-            }
-            output.push_str(&block.text);
-        }
+        let mut output = blocks.join("\n\n");
         if !output.is_empty() {
             output.push('\n');
         }
@@ -360,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn compiles_plain_text_with_headings_and_separator() {
+    fn compiles_plain_text_prose_only() {
         let mut project = Project::new("My Novel");
         project.binder = vec![
             BinderNode::Folder(FolderNode {
@@ -373,10 +370,11 @@ mod tests {
             BinderNode::Document(DocumentNode::new("Epilogue", "    The end.\r\n")),
         ];
 
+        // M8: prose-only. Folder titles and scene separators are ignored.
         let default = project.compile_plain_text(&PlainTextOptions::default());
         assert_eq!(
             default,
-            "Chapter One\n\n\tFirst paragraph.\n\nSecond paragraph.\n\n    The end.\n"
+            "\tFirst paragraph.\n\nSecond paragraph.\n\n    The end.\n"
         );
 
         let cleaned = project.compile_plain_text(&PlainTextOptions {
@@ -386,7 +384,7 @@ mod tests {
         });
         assert_eq!(
             cleaned,
-            "First paragraph.\n\n***\n\nSecond paragraph.\n\n***\n\nThe end.\n"
+            "First paragraph.\n\nSecond paragraph.\n\nThe end.\n"
         );
     }
 

@@ -512,7 +512,7 @@ mod tests {
             }
         );
         let (loaded, report) = load_project(&tux).unwrap();
-        assert_eq!(loaded.binder[0].title(), "Scene 1 (saved) + later");
+        assert_eq!(loaded.binder[0].title(), "Chapter 1 (saved) + later");
         assert_eq!(report.twin_status, TwinStatus::Match);
         assert!(
             paths

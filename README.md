@@ -8,14 +8,15 @@ not typesetting.
 
 ## Status
 
-**Milestone M7 complete** — a safer **unsaved-first startup** (empty in-memory
-project until you save), in-editor **Find/Replace** (`Ctrl+H`), **prose zoom**
-(`Ctrl/Cmd + +`, `-`, `0`), configurable **Tab / Shift+Tab** indentation, and a
-cleaned-up Settings UI (simplified Theme/Fonts/General tabs, ASCII-clean labels).
+**Milestone M8 complete** - a **chapters-only binder** with an **All (read-only)**
+combined chapter view (replaces Scrivenings), a simplified chapter inspector
+(title, synopsis, word count only), and a **prose-only** `.txt` twin/export
+(document bodies only).
 
-It also carries M6 (recent files library, focus mode, packaging/docs/icons), M5
-(theme editor/font importing/General settings) and M4 (binder, inspector,
-search, Scrivenings). Persistence is crash-safe. Tuxcriba is still in
+It also carries M7 (unsaved-first startup, Find/Replace, prose zoom, Tab/Shift+Tab
+indentation, cleaned-up Settings UI), M6 (recent files library, focus mode,
+packaging/docs/icons), M5 (theme editor/font importing/General settings) and M4
+(binder/search foundations). Persistence is crash-safe. Tuxcriba is still in
 **pre-1.0 active development**.
 
 It is usable for real drafting, and the storage format is designed to be safe
@@ -32,8 +33,8 @@ occasional breaking change while the core workflow settles.
   plain-text twin
 - **Smart punctuation:** full set (`--` → `—`, curly quotes, `…`, `«»`, etc.),
   toggleable and undoable as single edits
-- **Structure:** Scrivener-style binder (chapters/scenes) with continuous
-  "scrivenings" writing across scenes
+- **Structure:** chapters-only binder with an **All (read-only)** combined
+  chapter view
 - **Files:** every save writes both an authoritative `.tux` project and a clean,
   auto-generated `.txt` twin
 
@@ -41,10 +42,10 @@ occasional breaking change while the core workflow settles.
 
 | Crate | Responsibility |
 |---|---|
-| `tuxcriba-core` | Model, binder tree ops, search, scrivening composition/reconciliation, smart typography, errors, paths, `AppConfig`, atomic file writes |
+| `tuxcriba-core` | Model, chapters-only binder normalization, search, scrivening composition/reconciliation, smart typography, errors, paths, `AppConfig`, atomic file writes |
 | `tuxcriba-theme` | Theme schema, built-in themes, user theme registry |
 | `tuxcriba-storage` | `.tux`/`.txt` codec, journaled saves, autosave, backups, recovery, recent files |
-| `tuxcriba-ui` | Desktop editor window, binder, metadata inspector, search, scrivenings view (M4); theme editor, font pickers/import, general settings dialog (M5) |
+| `tuxcriba-ui` | Desktop editor window, chapters-only binder, metadata inspector, search, All read-only view (M8); theme editor, font pickers/import, general settings dialog (M5) |
 | `tuxcriba-cli` | `tuxcriba` binary: launches the GUI by default, plus headless config/theme/project tools |
 
 ## Running the editor (GUI)
@@ -66,12 +67,11 @@ cargo build --release -p tuxcriba-cli
 ```
 
 The toolbar provides **New**, **Library**, **Open...**, **Save As...**,
-**Save**, **Undo**, **Redo**, view toggles (**Scene** / **Scrivenings**), and
-panel toggles (**Binder**, **Find**, **Replace**, **Info**, **Focus**,
-**Settings**). The window title shows `Tuxcriba — {project title}`. The status
-bar shows word count, character count, live save state, the active scene (or
-`Scrivenings · <scene>` context), the active theme, and a Focus indicator when
-focus mode is active.
+**Save**, **Undo**, **Redo**, and panel toggles (**Binder**, **Find**,
+**Replace**, **Info**, **Focus**, **Settings**). The window title shows
+`Tuxcriba - {project title}`. The status bar shows word count, character count,
+live save state, the active chapter (or `All chapters (read-only) - <chapter>`
+context), the active theme, and a Focus indicator when focus mode is active.
 
 Startup is non-destructive: if there is no manuscript to reopen, Tuxcriba opens
 an empty unsaved in-memory project (`Not saved yet`) and writes no `.tux`,
@@ -91,7 +91,7 @@ or switching a saved manuscript flushes pending edits before switching.
 | New `.tux` project | `Ctrl+N` / `Cmd+N` |
 | Open project search | `Ctrl+F` / `Cmd+F` (works in prose and metadata fields; not Shift+F) |
 | Open Replace | `Ctrl+H` / `Cmd+H` (or toolbar **Replace**) |
-| Replace current / Replace all | Use **Replace** / **Replace all** in the Replace row (scoped to current scene in Scene mode, or manuscript/Scrivenings scope; separators are protected) |
+| Replace current / Replace all | Use **Replace** / **Replace all** in the Replace row (scoped to the current chapter; editing is disabled in the All read-only view) |
 | Zoom prose in / out / reset | `Ctrl/Cmd + +` (or `=`), `Ctrl/Cmd + -`, `Ctrl/Cmd + 0` |
 | Indent / outdent | `Tab` / `Shift+Tab` (inserts tab unit at caret or indents/outdents selected lines) |
 | Toggle focus mode | `Ctrl+Shift+F` / `Cmd+Shift+F` (or toolbar **Focus**) |
@@ -109,113 +109,40 @@ project's first save).
 
 ### Binder
 
-The left **Binder** panel lists folders (chapters) with `▾`/`▸` disclosure
-toggles and scenes indented beneath them in manuscript order.
+The left **Binder** panel is **chapters-only**. It shows an **All (read-only)**
+row followed by chapter rows in manuscript order.
 
-- **+ Scene** and **+ Chapter** create a scene (`Scene N`) or folder
-  (`Chapter N`, lowest unused number) relative to the anchor item (the selected
-  binder node, or the active scene if none is selected):
-  - Anchor is a **folder**: appended inside that folder, which is expanded.
-  - Anchor is a **scene**: inserted immediately after it in its sibling list
-    (inside the same chapter if the anchor scene is nested).
-  - No valid anchor: appended at the root of the binder.
-- **+ Scene** opens the new scene in **Scene** mode with the caret at the start
-  and focuses the prose editor. **+ Chapter** selects the new folder and, when
-  the inspector is open, focuses its **Title** field so you can rename it right
-  away.
-- Click a scene to open it in Scene mode (or move the caret to it in Scrivenings
-  mode). Click a folder row to select it for metadata/scope operations.
-- The binder action row (**`↑` `↓` `←` `→` `Del`**) acts on the selected node:
-  - `↑` / `↓`: move among its current siblings.
-  - `→` (Indent): nest at the end of the immediately preceding sibling folder
-    (expanding it). Disabled as a no-op if first among siblings or preceded by
-    a scene.
-  - `←` (Outdent): move out of its parent folder to sit immediately after that
-    folder in the grandparent (or root) list. No-op at root.
-  - `Del`: opens an inline confirmation banner (`Delete '<title>'?` with
-    **Delete** / **Cancel**) — nothing is removed until confirmed.
-- Deleting a node removes its whole subtree. Deletion is guarded by **two full
-  journaled saves**: a `"before-delete"` save (if this fails, deletion is
-  cancelled and the notice explains why) and an `"after-delete"` save, so
-  verified backups exist both before and after the change. If no scenes would
-  remain, a fresh `"Scene 1"` is created automatically so a project is never
-  scene-less.
+- **+ Chapter** creates a new chapter (`Chapter N`) after the selected chapter.
+- **Up / Down** move the selected chapter within the manuscript.
+- **Del** asks for confirmation, then deletes the selected chapter. The last
+  remaining chapter cannot be deleted and is replaced by a fresh empty
+  `Chapter 1`.
+- Clicking **All (read-only)** opens the combined read-only chapter view.
+  Clicking a chapter row opens that chapter for normal editing.
+- Binder changes are saved through the same `.tux`/`.txt` autosave path as text
+  changes.
 
-### Scene metadata (inspector)
+### Inspector
 
-The right **Info** panel shows metadata for the selected node (falling back to
-the active scene, or first scene):
+The right **Inspector** panel edits metadata for the selected chapter:
 
-- For a **scene**: **Title**, **Synopsis** (multi-line notes box), **Status**
-  (free text, e.g. `Draft`), **Label** (optional free text, e.g. `POV` or a color
-  tag name), and the scene's word count.
-- For a **folder**: **Title**, scene count in its subtree, **Expand/Collapse
-  folder**, and **View in Scrivenings** (opens that folder's scenes in
-  Scrivenings mode).
+- **Chapter:** title, synopsis (multi-line), and chapter word count.
+- **All (read-only):** shows the combined-chapter summary (chapter count and
+  total words).
 
-Metadata fields never modify prose text or touch the prose editor's cursor or
-undo history. They sync into the project model immediately and flow through the
-same debounced autosave, manual save (toolbar **Save**, or `Ctrl+S` while prose
-or the Synopsis box is focused), and close-time flush as prose.
+Edits are saved automatically with the manuscript and reflected in the binder
+titles.
 
-### Search
+### All (read-only combined chapter)
 
-- **`Ctrl+F` / `Cmd+F`** (or toolbar **Find**) opens the search bar and focuses
-  its input. `Ctrl+F` works even while typing in prose, synopsis, or metadata
-  inputs. Pressing `Ctrl+F` again is safe (does not reset your query or place).
-- Typing in **Search manuscript…** searches every scene in the project (search
-  runs across the whole manuscript even when a chapter scrivenings scope is
-  active) and immediately selects the first match in prose.
-- **`Enter`** (in the search box) or **Next** advances to the next match and
-  wraps around; **Prev** goes back. **`F3`** / **`Shift+F3`** step next/previous
-  anywhere while search is open (including when prose has focus), without ever
-  inserting a newline into prose. `Enter` is never handled globally, so pressing
-  it in prose still inserts a paragraph break as usual.
-- **`Aa`** toggles case sensitivity and re-runs the search.
-- **All matches are highlighted** in prose; the **current match** uses a bold,
-  high-contrast highlight color that keeps WCAG AA (≥ 4.5:1) contrast against
-  the theme's editor background on both light and dark themes.
-- Below the bar, a clickable **results list** (up to 200 rows shown) displays
-  `Title — snippet` for each hit; clicking a row jumps straight to that match.
-  The bar shows `k of n` progress (or `No matches`).
-- Jumping to a match expands collapsed ancestor folders, selects the match in
-  the editor, and — in Scrivenings mode — selects the exact span within the
-  composed text (temporarily widening scope to `Manuscript` if the hit's scene
-  is outside the current folder scope).
-- **Replace** (`Ctrl+H` / `Cmd+H`, or toolbar **Replace**) opens a Replace row
-  below the search bar. **Replace** changes the current match in the active
-  view; **Replace all** changes every match in the active view scope. Replacements
-  are undoable as a single step, scoped to the current scene in Scene mode or the
-  current Scrivenings/manuscript scope, and never modify `***` scene separators.
-- **`Esc`** (works even when another widget captured the key), the **`x`**
-  button, or **Find** closes search and returns focus to prose, keeping the
-  query and last match position for next time. Closing search removes match
-  highlights.
+The binder's **All (read-only)** row opens a continuous, read-only view of the
+whole manuscript. Chapters are composed in binder order with protected
+separators between them.
 
-### Scrivenings (continuous multi-scene view)
-
-Toggle **Scrivenings** in the toolbar to edit multiple scenes in one continuous
-prose buffer separated by a fixed scene-break marker (`\n\n***\n\n`). Toggle
-**Scene** to return to editing just the active scene.
-
-- **Scopes:** the scope bar above the editor offers **Manuscript** (all scenes
-  in binder order) plus one button per non-empty folder/chapter. You can also
-  open a specific chapter's scope directly from its inspector via **View in
-  Scrivenings**.
-- **Protected `***` separators:** edits are reconciled against scene spans. Any
-  edit wholly inside one scene (typing, smart punctuation, paste, `Enter` with
-  first-line indent — even right at a scene's end — and undo/redo) updates only
-  that scene's body. Any edit that modifies a `***` separator or spans across a
-  scene break is **rejected and rolled back automatically**, leaving text,
-  cursor, and undo/redo stacks untouched, and shows:
-  `Scene separators are protected — click inside a scene to edit it`.
-  The notice clears as soon as you make a clean edit inside a scene.
-- **Clicking a scene** in the binder while in Scrivenings mode keeps you in
-  Scrivenings and moves the caret to that scene; the status bar context shows
-  `Scrivenings · <scene title>` for the scene containing the caret.
-- Switching modes or scopes syncs pending edits into the project before
-  rebuilding the view; word/character counts and open search results stay
-  current.
+- The All view is **read-only**: typing, paste, replace, and indentation are
+  blocked there.
+- Clicking a chapter row opens that chapter for normal editing.
+- Search can still locate matches across the manuscript.
 
 ### Theme editor, fonts and settings
 

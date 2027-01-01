@@ -8,14 +8,14 @@ use iced::widget::{
     button, column, container, row, scrollable, text, text_editor, text_input, Space,
 };
 use iced::{Center, Element, Fill, Font, Length};
-use tuxcriba_core::{BinderNode, Project, ScriveningScope};
+use tuxcriba_core::{BinderNode, Project};
 use tuxcriba_theme::Theme;
 
 use super::style::{
     accent_button_style, danger_button_style, panel_editor_style, selectable_row_button,
     surface_container, text_color, text_input_style, toolbar_button as toolbar_button_style,
 };
-use super::{inspector_target_id, panel_key_binding, Message, State};
+use super::{inspector_target_id, panel_key_binding, EditorMode, Message, State};
 
 const MAX_SEARCH_HITS_SHOWN: usize = 200;
 
@@ -94,22 +94,9 @@ pub(crate) fn collect_binder_rows(project: &Project) -> Vec<BinderRowView> {
     }
     let mut rows = Vec::new();
     walk(&project.binder, 0, &mut rows);
+    // M8: chapters-only binder view - show only documents.
+    rows.retain(|r| !r.is_folder);
     rows
-}
-
-/// `(folder_id, folder_title)` pairs in binder order, for scrivenings scope buttons.
-pub(crate) fn collect_folder_scopes(project: &Project) -> Vec<(String, String)> {
-    fn walk(nodes: &[BinderNode], out: &mut Vec<(String, String)>) {
-        for node in nodes {
-            if let BinderNode::Folder(folder) = node {
-                out.push((folder.id.clone(), folder.title.clone()));
-                walk(&folder.children, out);
-            }
-        }
-    }
-    let mut folders = Vec::new();
-    walk(&project.binder, &mut folders);
-    folders
 }
 
 fn one_line_flat(text: &str) -> String {
@@ -177,26 +164,15 @@ pub(crate) fn binder_view(state: &State) -> Element<'_, Message> {
     );
 
     children.push(
-        row![
-            container(toolbar_button(
-                "+ Scene",
-                Some(Message::NewScene),
-                theme,
-                ui_font,
-                ui_size - 1.0,
-            ))
-            .width(Fill)
-            .padding([0.0, 2.0]),
-            container(toolbar_button(
-                "+ Chapter",
-                Some(Message::NewFolder),
-                theme,
-                ui_font,
-                ui_size - 1.0,
-            ))
-            .width(Fill)
-            .padding([0.0, 2.0]),
-        ]
+        row![container(toolbar_button(
+            "+ Chapter",
+            Some(Message::NewScene),
+            theme,
+            ui_font,
+            ui_size - 1.0,
+        ))
+        .width(Fill)
+        .padding([0.0, 2.0]),]
         .width(Fill)
         .padding([0.0, 4.0])
         .into(),
@@ -263,8 +239,18 @@ pub(crate) fn binder_view(state: &State) -> Element<'_, Message> {
     }
 
     let mut tree_rows: Vec<Element<'_, Message>> = Vec::new();
+    // M8: "All" root read-only combined chapter replaces Scrivenings.
+    let all_selected = state.mode == EditorMode::Scrivenings;
+    tree_rows.push(
+        button(text("All (read-only)").font(ui_font).size(ui_size - 1.0))
+            .width(Fill)
+            .on_press(Message::SetEditorMode(EditorMode::Scrivenings))
+            .padding([4.0, 6.0])
+            .style(selectable_row_button(theme, all_selected))
+            .into(),
+    );
     for row_view in rows {
-        let is_selected = selected.as_deref() == Some(row_view.id.as_str());
+        let is_selected = !all_selected && selected.as_deref() == Some(row_view.id.as_str());
         let indent = 4.0 + row_view.depth as f32 * 14.0;
         let max_label_chars = 24usize.saturating_sub(row_view.depth * 2).max(12);
         let label = truncate_chars(&display_title(&row_view.title), max_label_chars);
@@ -318,16 +304,18 @@ pub(crate) fn binder_view(state: &State) -> Element<'_, Message> {
 
 enum InspectorData {
     Missing,
+    All {
+        chapter_count: usize,
+        words: usize,
+    },
     Folder {
         id: String,
         title: String,
         collapsed: bool,
         scene_count: usize,
     },
-    Scene {
+    Chapter {
         title: String,
-        status: String,
-        label: String,
         words: usize,
     },
 }
@@ -371,31 +359,69 @@ pub(crate) fn inspector_view(state: &State) -> Element<'_, Message> {
 
     let data = {
         let project = state.project.lock().unwrap_or_else(|e| e.into_inner());
-        match inspector_target_id(
-            &project,
-            state.selected_node_id.as_deref(),
-            &state.active_doc_id,
-        )
-        .and_then(|id| project.node(&id))
-        {
-            Some(BinderNode::Folder(folder)) => InspectorData::Folder {
-                id: folder.id.clone(),
-                title: folder.title.clone(),
-                collapsed: folder.collapsed,
-                scene_count: folder.documents().len(),
-            },
-            Some(BinderNode::Document(doc)) => InspectorData::Scene {
-                title: doc.title.clone(),
-                status: doc.status.clone(),
-                label: doc.label.clone(),
-                words: doc.word_count(),
-            },
-            None => InspectorData::Missing,
+        if state.mode == EditorMode::Scrivenings {
+            InspectorData::All {
+                chapter_count: project.scene_count(),
+                words: project.word_count(),
+            }
+        } else {
+            match inspector_target_id(
+                &project,
+                state.selected_node_id.as_deref(),
+                &state.active_doc_id,
+            )
+            .and_then(|id| project.node(&id))
+            {
+                Some(BinderNode::Folder(folder)) => InspectorData::Folder {
+                    id: folder.id.clone(),
+                    title: folder.title.clone(),
+                    collapsed: folder.collapsed,
+                    scene_count: folder.documents().len(),
+                },
+                Some(BinderNode::Document(doc)) => InspectorData::Chapter {
+                    title: doc.title.clone(),
+                    words: doc.word_count(),
+                },
+                None => InspectorData::Missing,
+            }
         }
     };
 
     let mut fields: Vec<Element<'_, Message>> = Vec::new();
     match data {
+        InspectorData::All {
+            chapter_count,
+            words,
+        } => {
+            fields.push(
+                text("ALL")
+                    .font(ui_font)
+                    .size(ui_size - 2.0)
+                    .style(text_color(colors.muted_text))
+                    .into(),
+            );
+            fields.push(
+                text("All chapters (read-only)")
+                    .font(ui_font)
+                    .size(ui_size)
+                    .style(text_color(colors.text))
+                    .into(),
+            );
+            fields.push(
+                text(format!("{chapter_count} chapters"))
+                    .font(ui_font)
+                    .size(ui_size - 2.0)
+                    .style(text_color(colors.muted_text))
+                    .into(),
+            );
+            fields.push(
+                text(format!("{words} words"))
+                    .font(ui_font)
+                    .size(ui_size - 2.0)
+                    .style(text_color(colors.muted_text))
+                    .into(),
+            );
+        }
         InspectorData::Folder {
             id,
             title,
@@ -435,22 +461,10 @@ pub(crate) fn inspector_view(state: &State) -> Element<'_, Message> {
                 ui_font,
                 ui_size - 1.0,
             ));
-            fields.push(toolbar_button(
-                "View in Scrivenings",
-                Some(Message::SetScriveningScope(ScriveningScope::Folder(id))),
-                theme,
-                ui_font,
-                ui_size - 1.0,
-            ));
         }
-        InspectorData::Scene {
-            title,
-            status,
-            label,
-            words,
-        } => {
+        InspectorData::Chapter { title, words } => {
             fields.push(
-                text("SCENE")
+                text("CHAPTER")
                     .font(ui_font)
                     .size(ui_size - 2.0)
                     .style(text_color(colors.muted_text))
@@ -459,7 +473,7 @@ pub(crate) fn inspector_view(state: &State) -> Element<'_, Message> {
             fields.push(labeled_input(
                 "Title",
                 &title,
-                "Scene title",
+                "Chapter title",
                 Message::RenameNodeTitle,
                 true,
                 theme,
@@ -489,24 +503,9 @@ pub(crate) fn inspector_view(state: &State) -> Element<'_, Message> {
                 .spacing(3)
                 .into(),
             );
-            fields.push(labeled_input(
-                "Status",
-                &status,
-                "Status (e.g. Draft)",
-                Message::NodeStatusChanged,
-                false,
-                theme,
-            ));
-            fields.push(labeled_input(
-                "Label",
-                &label,
-                "Label (optional)",
-                Message::NodeLabelChanged,
-                false,
-                theme,
-            ));
+
             fields.push(
-                text(format!("{words} words in scene"))
+                text(format!("{words} words in chapter"))
                     .font(ui_font)
                     .size(ui_size - 2.0)
                     .style(text_color(colors.muted_text))
@@ -612,8 +611,8 @@ pub(crate) fn search_panel(state: &State) -> Element<'_, Message> {
     // `results` and never drops input focus or recreates prose widget state.
     let replace_slot: Element<'_, Message> = if state.replace_open {
         let scope_label = match state.mode {
-            super::EditorMode::Scene => "Scope: scene",
-            super::EditorMode::Scrivenings => "Scope: Scrivenings",
+            super::EditorMode::Scene => "Scope: chapter",
+            super::EditorMode::Scrivenings => "Scope: All chapters (read-only)",
         };
         let scope_spans: Option<&[tuxcriba_core::SceneSpan]> = match state.mode {
             super::EditorMode::Scene => None,
