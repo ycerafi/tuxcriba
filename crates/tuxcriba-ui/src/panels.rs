@@ -4,7 +4,9 @@
 //! `text_input` copies its value/placeholder and `text` receives owned `String`s,
 //! so every widget outlives the short lock scope it was read under.
 
-use iced::widget::{button, column, container, row, scrollable, text, text_editor, text_input};
+use iced::widget::{
+    button, column, container, row, scrollable, text, text_editor, text_input, Space,
+};
 use iced::{Center, Element, Fill, Font, Length};
 use tuxcriba_core::{BinderNode, Project, ScriveningScope};
 use tuxcriba_theme::Theme;
@@ -19,6 +21,7 @@ const MAX_SEARCH_HITS_SHOWN: usize = 200;
 
 pub(crate) const PROSE_EDITOR_ID: &str = "prose-editor";
 pub(crate) const SEARCH_INPUT_ID: &str = "search-input";
+pub(crate) const REPLACE_INPUT_ID: &str = "replace-input";
 pub(crate) const NODE_TITLE_INPUT_ID: &str = "node-title-input";
 
 pub(crate) fn toolbar_button<'a>(
@@ -125,7 +128,7 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     let mut chars = input.chars();
     let mut out: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
-        out.push('…');
+        out.push_str("...");
     }
     out
 }
@@ -468,7 +471,7 @@ pub(crate) fn inspector_view(state: &State) -> Element<'_, Message> {
                         .size(ui_size - 2.0)
                         .style(text_color(colors.muted_text)),
                     text_editor(&state.synopsis)
-                        .placeholder("Synopsis…")
+                        .placeholder("Synopsis...")
                         .font(ui_font)
                         .size(ui_size)
                         .height(Length::Fixed(110.0))
@@ -549,14 +552,14 @@ pub(crate) fn search_panel(state: &State) -> Element<'_, Message> {
     let has_hits = !state.search_hits.is_empty();
     let bar = container(
         row![
-            text_input("Search manuscript…", &state.search_query)
+            text_input("Search manuscript...", &state.search_query)
                 .id(SEARCH_INPUT_ID)
                 .on_input(Message::SearchQueryChanged)
                 .on_submit(Message::SearchNext)
                 .font(ui_font)
                 .size(ui_size)
                 .padding([4.0, 8.0])
-                .width(Length::Fixed(250.0))
+                .width(Length::Fixed(230.0))
                 .style(text_input_style(theme)),
             styled_toolbar_button(
                 "Aa",
@@ -572,8 +575,8 @@ pub(crate) fn search_panel(state: &State) -> Element<'_, Message> {
                     .size(ui_size - 1.0)
                     .style(text_color(colors.muted_text)),
             )
-            .width(Length::Fixed(86.0))
-            .padding([4.0, 6.0]),
+            .width(Length::Fixed(76.0))
+            .padding([4.0, 4.0]),
             toolbar_button(
                 "Prev",
                 has_hits.then_some(Message::SearchPrev),
@@ -588,11 +591,14 @@ pub(crate) fn search_panel(state: &State) -> Element<'_, Message> {
                 ui_font,
                 ui_size - 1.0,
             ),
-            text("Enter: next · Esc: close")
-                .font(ui_font)
-                .size(ui_size - 2.0)
-                .style(text_color(colors.muted_text)),
-            toolbar_button("×", Some(Message::CloseSearch), theme, ui_font, ui_size,),
+            toolbar_button(
+                "Replace",
+                Some(Message::OpenReplace),
+                theme,
+                ui_font,
+                ui_size - 1.0,
+            ),
+            toolbar_button("x", Some(Message::CloseSearch), theme, ui_font, ui_size),
         ]
         .spacing(6)
         .align_y(Center),
@@ -601,10 +607,67 @@ pub(crate) fn search_panel(state: &State) -> Element<'_, Message> {
     .padding([6.0, theme.ui.padding])
     .style(surface_container(colors.surface, colors.border, 0.0));
 
-    // Always render `column![bar, results]` with a fixed-height results container:
-    // switching the root widget between `bar` and `column` (or toggling `results`)
-    // would replace `text_input`'s widget tree state and drop input focus on the
-    // first keystroke that produces a match.
+    // Keep a fixed 3-child root `column![bar, replace_slot, results]` so toggling
+    // the Replace row never shifts `bar` (child 0, holding SEARCH_INPUT_ID) or
+    // `results` and never drops input focus or recreates prose widget state.
+    let replace_slot: Element<'_, Message> = if state.replace_open {
+        let scope_label = match state.mode {
+            super::EditorMode::Scene => "Scope: scene",
+            super::EditorMode::Scrivenings => "Scope: Scrivenings",
+        };
+        let scope_spans: Option<&[tuxcriba_core::SceneSpan]> = match state.mode {
+            super::EditorMode::Scene => None,
+            super::EditorMode::Scrivenings => Some(state.scrivening.spans.as_slice()),
+        };
+        let can_replace = !state.search_query.is_empty()
+            && !super::view_matches(
+                &state.editor.text(),
+                &state.search_query,
+                state.case_sensitive,
+                scope_spans,
+            )
+            .is_empty();
+        container(
+            row![
+                text_input("Replace with...", &state.replace_text)
+                    .id(REPLACE_INPUT_ID)
+                    .on_input(Message::ReplaceTextChanged)
+                    .on_submit(Message::ReplaceCurrent)
+                    .font(ui_font)
+                    .size(ui_size)
+                    .padding([4.0, 8.0])
+                    .width(Length::Fixed(230.0))
+                    .style(text_input_style(theme)),
+                toolbar_button(
+                    "Replace",
+                    can_replace.then_some(Message::ReplaceCurrent),
+                    theme,
+                    ui_font,
+                    ui_size - 1.0,
+                ),
+                toolbar_button(
+                    "Replace all",
+                    can_replace.then_some(Message::ReplaceAll),
+                    theme,
+                    ui_font,
+                    ui_size - 1.0,
+                ),
+                text(scope_label)
+                    .font(ui_font)
+                    .size(ui_size - 2.0)
+                    .style(text_color(colors.muted_text)),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        )
+        .width(Fill)
+        .padding([4.0, theme.ui.padding])
+        .style(surface_container(colors.surface, colors.border, 0.0))
+        .into()
+    } else {
+        Space::new().into()
+    };
+
     let mut rows: Vec<Element<'_, Message>> = Vec::new();
     for (index, hit) in state
         .search_hits
@@ -613,7 +676,7 @@ pub(crate) fn search_panel(state: &State) -> Element<'_, Message> {
         .enumerate()
     {
         let label = format!(
-            "{} — {}",
+            "{} - {}",
             truncate_chars(&display_title(&hit.doc_title), 20),
             truncate_chars(&one_line_flat(&hit.snippet), 72)
         );
@@ -635,5 +698,5 @@ pub(crate) fn search_panel(state: &State) -> Element<'_, Message> {
         .padding([2.0, theme.ui.padding])
         .style(surface_container(colors.surface, colors.border, 0.0));
 
-    column![bar, results].width(Fill).into()
+    column![bar, replace_slot, results].width(Fill).into()
 }

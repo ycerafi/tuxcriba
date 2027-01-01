@@ -12,19 +12,18 @@ use iced::widget::{
 };
 use iced::{Center, Element, Fill, Font, Length};
 use tuxcriba_core::QuoteStyle;
-use tuxcriba_theme::{Theme, ThemeMode};
+use tuxcriba_theme::Theme;
 
-use crate::fonts::{self, GENERIC_FAMILIES};
+use crate::fonts;
 use crate::panels::{styled_toolbar_button, toolbar_button};
 use crate::settings::{
-    ColorKey, FontTarget, GeneralNumberField, IndentPreset, SettingsTab, ThemeSlider, ThemeSubTab,
-    WritingToggle, AUTOSAVE_INPUT_ID, BACKUP_RETENTION_INPUT_ID, FIRST_LINE_INDENT_INPUT_ID,
-    FONT_FAMILY_INPUT_ID, FONT_FILTER_INPUT_ID, FONT_SIZE_INPUT_ID, RECENT_LIMIT_INPUT_ID,
-    THEME_NAME_INPUT_ID,
+    ColorKey, IndentPreset, SettingsTab, ThemeSlider, ThemeSubTab, WritingToggle,
+    FIRST_LINE_INDENT_INPUT_ID, FONT_FAMILY_INPUT_ID, FONT_FILTER_INPUT_ID, FONT_SIZE_INPUT_ID,
+    TAB_SIZE_INPUT_ID, THEME_NAME_INPUT_ID,
 };
 use crate::style::{
-    danger_button_style, font_from_family, iced_color, selectable_row_button, surface_container,
-    text_color, text_input_style,
+    font_from_family, iced_color, selectable_row_button, surface_container, text_color,
+    text_input_style,
 };
 use crate::{Message, State};
 
@@ -90,47 +89,33 @@ pub(crate) fn settings_overlay(state: &State) -> Element<'_, Message> {
         SettingsTab::General => general_tab(state),
     };
 
-    let theme_tab_active = s.tab == SettingsTab::Theme;
-    let status_line = s
-        .status
-        .as_deref()
-        .or(s.config_hint.as_deref())
-        .unwrap_or("Changes preview live. Press Save to store theme TOML.");
-
-    let footer = row![
-        text(status_line.to_string())
-            .font(ui_font)
-            .size(ui_size - 1.0)
-            .style(text_color(colors.muted_text))
-            .width(Fill),
-        toolbar_button(
-            "Save",
-            theme_tab_active.then_some(Message::ThemeSave),
-            theme,
-            ui_font,
-            ui_size,
-        ),
-        toolbar_button(
-            "Save a copy",
-            theme_tab_active.then_some(Message::ThemeSaveAs),
-            theme,
-            ui_font,
-            ui_size,
-        ),
-        toolbar_button(
-            "Revert",
-            theme_tab_active.then_some(Message::ThemeRevert),
-            theme,
-            ui_font,
-            ui_size,
-        ),
-        button(text("Delete").font(ui_font).size(ui_size))
-            .on_press_maybe(theme_tab_active.then_some(Message::ThemeDelete))
-            .padding([4.0, 8.0])
-            .style(danger_button_style(theme)),
-    ]
-    .spacing(8)
-    .align_y(Center);
+    let footer: Element<'_, Message> = if s.tab == SettingsTab::Theme {
+        let status_line = s
+            .status
+            .as_deref()
+            .unwrap_or("Changes preview live. Press Save to store theme TOML.");
+        row![
+            text(status_line.to_string())
+                .font(ui_font)
+                .size(ui_size - 1.0)
+                .style(text_color(colors.muted_text))
+                .width(Fill),
+            toolbar_button("New", Some(Message::ThemeNew), theme, ui_font, ui_size),
+            toolbar_button("Save", Some(Message::ThemeSave), theme, ui_font, ui_size),
+            toolbar_button(
+                "Revert",
+                Some(Message::ThemeRevert),
+                theme,
+                ui_font,
+                ui_size
+            ),
+        ]
+        .spacing(8)
+        .align_y(Center)
+        .into()
+    } else {
+        Space::new().into()
+    };
 
     let card = container(
         column![header, tab_bar, body, footer]
@@ -238,24 +223,8 @@ fn theme_tab(state: &State) -> Element<'_, Message> {
         .style(text_input_style(theme));
 
     let name_row = row![
-        text("Name").font(ui_font).size(ui_size),
+        text("Name:").font(ui_font).size(ui_size),
         container(name_input).width(Fill),
-        styled_toolbar_button(
-            "Dark",
-            Some(Message::ThemeModeSelected(ThemeMode::Dark)),
-            s.draft.mode == ThemeMode::Dark,
-            theme,
-            ui_font,
-            ui_size,
-        ),
-        styled_toolbar_button(
-            "Light",
-            Some(Message::ThemeModeSelected(ThemeMode::Light)),
-            s.draft.mode == ThemeMode::Light,
-            theme,
-            ui_font,
-            ui_size,
-        ),
     ]
     .spacing(8)
     .align_y(Center);
@@ -319,7 +288,7 @@ fn colors_sub_tab(state: &State) -> Element<'_, Message> {
         "below WCAG AA 4.5:1"
     };
 
-    let mut col = column![text(format!("Prose contrast: {ratio:.2}:1 â€” {verdict}"))
+    let mut col = column![text(format!("Prose contrast: {ratio:.2}:1 - {verdict}"))
         .font(ui_font)
         .size(ui_size)
         .style(text_color(if ratio >= 4.5 {
@@ -576,39 +545,11 @@ fn fonts_tab(state: &State) -> Element<'_, Message> {
     let ui_size = theme.typography.ui_font_size;
     let s = &state.settings;
 
-    let target_row = row![
-        text("Apply font to:")
-            .font(ui_font)
-            .size(ui_size)
-            .style(text_color(colors.text)),
-        styled_toolbar_button(
-            "Prose font",
-            Some(Message::FontTargetSelected(FontTarget::Prose)),
-            s.font_target == FontTarget::Prose,
-            theme,
-            ui_font,
-            ui_size,
-        ),
-        styled_toolbar_button(
-            "UI font",
-            Some(Message::FontTargetSelected(FontTarget::Ui)),
-            s.font_target == FontTarget::Ui,
-            theme,
-            ui_font,
-            ui_size,
-        ),
-    ]
-    .spacing(8)
-    .align_y(Center);
-
-    let family_value = s.family_buffer(s.font_target).to_string();
-    let current_family = match s.font_target {
-        FontTarget::Prose => &s.draft.typography.font_family,
-        FontTarget::Ui => &s.draft.typography.ui_font_family,
-    };
+    let family_value = s.prose_family_buffer.clone();
+    let current_family = &s.draft.typography.font_family;
 
     let family_input_row = row![
-        text("Family:")
+        text("Name:")
             .font(ui_font)
             .size(ui_size)
             .style(text_color(colors.text)),
@@ -624,45 +565,12 @@ fn fonts_tab(state: &State) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Center);
 
-    let generic_row = row![
-        text("Generic:")
-            .font(ui_font)
-            .size(ui_size - 1.0)
-            .style(text_color(colors.muted_text)),
-        styled_toolbar_button(
-            "serif",
-            Some(Message::FontFamilyPicked(GENERIC_FAMILIES[0].to_string())),
-            current_family.eq_ignore_ascii_case(GENERIC_FAMILIES[0]),
-            theme,
-            font_from_family("serif"),
-            ui_size,
-        ),
-        styled_toolbar_button(
-            "sans-serif",
-            Some(Message::FontFamilyPicked(GENERIC_FAMILIES[1].to_string())),
-            current_family.eq_ignore_ascii_case(GENERIC_FAMILIES[1]),
-            theme,
-            font_from_family("sans-serif"),
-            ui_size,
-        ),
-        styled_toolbar_button(
-            "monospace",
-            Some(Message::FontFamilyPicked(GENERIC_FAMILIES[2].to_string())),
-            current_family.eq_ignore_ascii_case(GENERIC_FAMILIES[2]),
-            theme,
-            font_from_family("monospace"),
-            ui_size,
-        ),
-    ]
-    .spacing(8)
-    .align_y(Center);
-
     let filter_row = row![
         text("Filter:")
             .font(ui_font)
             .size(ui_size)
             .style(text_color(colors.text)),
-        text_input("Type to filter familiesâ€¦", &s.font_filter)
+        text_input("Type to filter families...", &s.font_filter)
             .id(FONT_FILTER_INPUT_ID)
             .on_input(Message::FontFilterChanged)
             .font(ui_font)
@@ -704,7 +612,7 @@ fn fonts_tab(state: &State) -> Element<'_, Message> {
 
     let action_row = row![
         toolbar_button(
-            "Import font fileâ€¦",
+            "Import font file...",
             Some(Message::FontImport),
             theme,
             ui_font,
@@ -721,9 +629,7 @@ fn fonts_tab(state: &State) -> Element<'_, Message> {
     .spacing(8);
 
     column![
-        target_row,
         family_input_row,
-        generic_row,
         filter_row,
         list_header,
         list_box,
@@ -755,36 +661,46 @@ fn general_tab(state: &State) -> Element<'_, Message> {
             .into()
     };
 
-    let col = column![
-        section_header("Saving & backups"),
+    let unit_row = row![
+        text("Tab unit:")
+            .font(ui_font)
+            .size(ui_size)
+            .style(text_color(colors.text)),
+        styled_toolbar_button(
+            "Tab character",
+            Some(Message::TabUnitSelected(false)),
+            !config.tab_insert_spaces,
+            theme,
+            ui_font,
+            ui_size,
+        ),
+        styled_toolbar_button(
+            "Spaces",
+            Some(Message::TabUnitSelected(true)),
+            config.tab_insert_spaces,
+            theme,
+            ui_font,
+            ui_size,
+        ),
+    ]
+    .spacing(8)
+    .align_y(Center);
+
+    let mut col = column![
+        section_header("Editing"),
+        unit_row,
         labeled_input(
-            GeneralNumberField::AutosaveSeconds.label(),
-            AUTOSAVE_INPUT_ID,
-            &s.autosave_buffer,
-            "5",
-            Message::AutosaveSecondsInput,
+            "Tab size (1-16)",
+            TAB_SIZE_INPUT_ID,
+            &s.tab_width_buffer,
+            "4",
+            Message::TabSizeInput,
             theme,
         ),
-        labeled_input(
-            GeneralNumberField::BackupRetention.label(),
-            BACKUP_RETENTION_INPUT_ID,
-            &s.backup_buffer,
-            "20",
-            Message::BackupRetentionInput,
-            theme,
-        ),
-        labeled_input(
-            GeneralNumberField::RecentFilesLimit.label(),
-            RECENT_LIMIT_INPUT_ID,
-            &s.recent_buffer,
-            "50",
-            Message::RecentFilesLimitInput,
-            theme,
-        ),
-        text(s.config_hint.clone().unwrap_or_default())
+        text("Tab inserts at the caret or indents selected lines; Shift+Tab removes indent.")
             .font(ui_font)
             .size(ui_size - 2.0)
-            .style(text_color(colors.warning)),
+            .style(text_color(colors.muted_text)),
         checkbox(config.strip_indent_in_plain_text)
             .label("Strip first-line indent in .txt (default for new projects)")
             .font(ui_font)
@@ -796,6 +712,10 @@ fn general_tab(state: &State) -> Element<'_, Message> {
             .text_size(ui_size)
             .on_toggle(Message::FocusModeDefaultToggled),
         text("Saved immediately to config.toml. A theme with [ui] focus_mode = true also starts focus mode on launch.")
+            .font(ui_font)
+            .size(ui_size - 2.0)
+            .style(text_color(colors.muted_text)),
+        text("Autosave and backups run automatically once a manuscript is saved.")
             .font(ui_font)
             .size(ui_size - 2.0)
             .style(text_color(colors.muted_text)),
@@ -811,7 +731,7 @@ fn general_tab(state: &State) -> Element<'_, Message> {
                 .size(ui_size)
                 .style(text_color(colors.text)),
             styled_toolbar_button(
-                "Curly (â€œâ€¦â€)",
+                "Curly",
                 Some(Message::QuoteStyleSelected(QuoteStyle::Curly)),
                 config.writing.quote_style == QuoteStyle::Curly,
                 theme,
@@ -819,7 +739,7 @@ fn general_tab(state: &State) -> Element<'_, Message> {
                 ui_size,
             ),
             styled_toolbar_button(
-                "Spanish (Â«â€¦Â»)",
+                "Spanish",
                 Some(Message::QuoteStyleSelected(QuoteStyle::Spanish)),
                 config.writing.quote_style == QuoteStyle::Spanish,
                 theme,
@@ -830,28 +750,37 @@ fn general_tab(state: &State) -> Element<'_, Message> {
         .spacing(10)
         .align_y(Center),
         checkbox(config.writing.smart_dashes)
-            .label("Smart dashes (-- â†’ â€”)")
+            .label("Smart dashes (-- to dash)")
             .font(ui_font)
             .text_size(ui_size)
             .on_toggle(|v| Message::WritingToggleSet(WritingToggle::Dashes, v)),
         checkbox(config.writing.smart_ellipsis)
-            .label("Smart ellipsis (... â†’ â€¦)")
+            .label("Smart ellipsis (...)")
             .font(ui_font)
             .text_size(ui_size)
             .on_toggle(|v| Message::WritingToggleSet(WritingToggle::Ellipsis, v)),
         checkbox(config.writing.smart_guillemets)
-            .label("Smart guillemets (<< â†’ Â«)")
+            .label("Smart guillemets (<<)")
             .font(ui_font)
             .text_size(ui_size)
             .on_toggle(|v| Message::WritingToggleSet(WritingToggle::Guillemets, v)),
         checkbox(config.writing.smart_symbols)
-            .label("Smart arrows (-> â†’ â†’, <- â†’ â†)")
+            .label("Smart arrows (-> and <-)")
             .font(ui_font)
             .text_size(ui_size)
             .on_toggle(|v| Message::WritingToggleSet(WritingToggle::Symbols, v)),
     ]
     .spacing(10)
     .width(Fill);
+
+    if let Some(hint) = &s.config_hint {
+        col = col.push(
+            text(hint.clone())
+                .font(ui_font)
+                .size(ui_size - 2.0)
+                .style(text_color(colors.warning)),
+        );
+    }
 
     container(scrollable(col).width(Fill).height(Fill))
         .width(Fill)

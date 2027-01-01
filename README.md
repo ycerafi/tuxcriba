@@ -8,11 +8,15 @@ not typesetting.
 
 ## Status
 
-**Milestone M6 complete** — a **recent files library**, **focus mode** with
-non-active-line dimming, and **packaging/docs/icon assets** for Windows, Linux
-and macOS. The app also carries M5's in-app theme editor/font importing/General
-settings, plus M4's binder, inspector, project search and Scrivenings.
-Persistence is crash-safe. Tuxcriba is still in **pre-1.0 active development**.
+**Milestone M7 complete** — a safer **unsaved-first startup** (empty in-memory
+project until you save), in-editor **Find/Replace** (`Ctrl+H`), **prose zoom**
+(`Ctrl/Cmd + +`, `-`, `0`), configurable **Tab / Shift+Tab** indentation, and a
+cleaned-up Settings UI (simplified Theme/Fonts/General tabs, ASCII-clean labels).
+
+It also carries M6 (recent files library, focus mode, packaging/docs/icons), M5
+(theme editor/font importing/General settings) and M4 (binder, inspector,
+search, Scrivenings). Persistence is crash-safe. Tuxcriba is still in
+**pre-1.0 active development**.
 
 It is usable for real drafting, and the storage format is designed to be safe
 and forward-compatible. Because it is pre-1.0, expect rough edges and the
@@ -49,8 +53,9 @@ Run `tuxcriba` with **no subcommand** to launch the GUI (with a subcommand, the
 same binary runs headless tools):
 
 ```sh
-# Launch the editor — reopens the most recent manuscript, or creates
-# <config dir>/Untitled.tux on first launch
+# Launch the editor — reopens the most recent manuscript when one exists,
+# otherwise starts an empty unsaved in-memory project (nothing is written until
+# you save)
 cargo run -p tuxcriba-cli
 
 # Open a specific .tux manuscript
@@ -60,23 +65,35 @@ cargo run -p tuxcriba-cli -- path/to/novel.tux
 cargo build --release -p tuxcriba-cli
 ```
 
-The toolbar provides **New**, **Library**, **Open…**, **Save As…**,
+The toolbar provides **New**, **Library**, **Open...**, **Save As...**,
 **Save**, **Undo**, **Redo**, view toggles (**Scene** / **Scrivenings**), and
-panel toggles (**Binder**, **Find**, **Info**, **Focus**, **Settings**). The
-window title shows `Tuxcriba — {project title}`. The status bar shows word
-count, character count, live save state, the active scene (or
+panel toggles (**Binder**, **Find**, **Replace**, **Info**, **Focus**,
+**Settings**). The window title shows `Tuxcriba — {project title}`. The status
+bar shows word count, character count, live save state, the active scene (or
 `Scrivenings · <scene>` context), the active theme, and a Focus indicator when
-focus mode is active. Open/New/Save As also record entries in the recent-files
-list, and autosave flushes pending edits whenever you switch manuscripts.
+focus mode is active.
+
+Startup is non-destructive: if there is no manuscript to reopen, Tuxcriba opens
+an empty unsaved in-memory project (`Not saved yet`) and writes no `.tux`,
+`.txt`, or `recent.json` entry until you save. **Ctrl+S** / **Save** on an
+unsaved project opens Save As; after a successful save, autosave starts and the
+manuscript is recorded in the recent-files list. **New** creates a fresh empty
+unsaved in-memory project. When an unsaved project has content, New/Open/Library
+open/Close prompt Save As first (Cancel keeps the current text intact). Opening
+or switching a saved manuscript flushes pending edits before switching.
 
 | Action | Shortcut (Windows/Linux / macOS) |
 |---|---|
 | Undo (typing group, smart replacement, paste, etc.) | `Ctrl+Z` / `Cmd+Z` |
 | Redo | `Ctrl+Y` or `Ctrl+Shift+Z` / `Cmd+Shift+Z` (or `Cmd+Y`) |
-| Save now (`.tux` + `.txt`) | `Ctrl+S` / `Cmd+S` (works in prose and the Synopsis box; toolbar **Save** works anywhere) |
+| Save now (`.tux` + `.txt`) | `Ctrl+S` / `Cmd+S` (works in prose and the Synopsis box; toolbar **Save** works anywhere; opens Save As for an unsaved project) |
 | Open `.tux` project | `Ctrl+O` / `Cmd+O` |
 | New `.tux` project | `Ctrl+N` / `Cmd+N` |
 | Open project search | `Ctrl+F` / `Cmd+F` (works in prose and metadata fields; not Shift+F) |
+| Open Replace | `Ctrl+H` / `Cmd+H` (or toolbar **Replace**) |
+| Replace current / Replace all | Use **Replace** / **Replace all** in the Replace row (scoped to current scene in Scene mode, or manuscript/Scrivenings scope; separators are protected) |
+| Zoom prose in / out / reset | `Ctrl/Cmd + +` (or `=`), `Ctrl/Cmd + -`, `Ctrl/Cmd + 0` |
+| Indent / outdent | `Tab` / `Shift+Tab` (inserts tab unit at caret or indents/outdents selected lines) |
 | Toggle focus mode | `Ctrl+Shift+F` / `Cmd+Shift+F` (or toolbar **Focus**) |
 | Open recent files library | `Ctrl+L` / `Cmd+L` (or toolbar **Library**) |
 | Next match (search box focused) | `Enter` |
@@ -86,8 +103,9 @@ list, and autosave flushes pending edits whenever you switch manuscripts.
 | Library filter / selection | type to filter; `Up`/`Down` select; `Enter` opens selected; **Remove** forgets entry (file kept) |
 
 Standard editing and motion keys (arrows, word/line jumps, selection, `Ctrl+A`,
-`Ctrl+C`/`Ctrl+X`/`Ctrl+V`) use the native editor widget bindings. `Save As…` is
-currently available from the toolbar button.
+`Ctrl+C`/`Ctrl+X`/`Ctrl+V`) use the native editor widget bindings. `Save As...` is
+available from the toolbar button (and is used automatically for an unsaved
+project's first save).
 
 ### Binder
 
@@ -164,7 +182,12 @@ or the Synopsis box is focused), and close-time flush as prose.
   the editor, and — in Scrivenings mode — selects the exact span within the
   composed text (temporarily widening scope to `Manuscript` if the hit's scene
   is outside the current folder scope).
-- **`Esc`** (works even when another widget captured the key), the **`×`**
+- **Replace** (`Ctrl+H` / `Cmd+H`, or toolbar **Replace**) opens a Replace row
+  below the search bar. **Replace** changes the current match in the active
+  view; **Replace all** changes every match in the active view scope. Replacements
+  are undoable as a single step, scoped to the current scene in Scene mode or the
+  current Scrivenings/manuscript scope, and never modify `***` scene separators.
+- **`Esc`** (works even when another widget captured the key), the **`x`**
   button, or **Find** closes search and returns focus to prose, keeping the
   query and last match position for next time. Closing search removes match
   highlights.
@@ -210,30 +233,27 @@ settings (if Find was open behind it, `Esc` closes settings first and a second
     **Solarized Dark**, **High Contrast**) or user theme in the left list — it
     previews immediately and is remembered in `config.toml`.
   - Rename in the **Name** box (shown with `*` in the list while unsaved edits
-    exist), switch **Dark**/**Light** mode, and edit **Colors** (all 17 theme
-    colors as hex `#RRGGBB`/`#RRGGBBAA`, with live preview on complete values and
-    `#RGB` shorthand normalized on `Enter`, plus a live WCAG contrast ratio for
-    prose text on the editor background) or **Layout** (prose/UI font size, line
-    height, column width, padding, corner radius, literal first-line indent with
-    `Tab` / `2 spaces` / `4 spaces` / `None` presets, and status-bar visibility),
-    plus **Start this theme with focus mode enabled** and **Focus mode non-active
-    line opacity** (0% = fully dimmed, 100% = no dimming).
-  - **Save** writes `<config dir>/themes/<Name>.toml` and makes it the active
-    theme. Bundled theme files are never modified — saving under a built-in
-    name (like `Paper`) creates a user override in `<config dir>/themes/`.
-  - **Save a copy** always creates a new non-overwriting copy (`Name Copy`,
-    `Name Copy 2`, …). **Revert** reloads the saved version of the active theme,
-    discarding unsaved previews. **Delete** removes a user theme's TOML (pure
-    built-ins cannot be deleted; deleting a built-in's user override restores
-    the built-in, and deleting a custom theme falls back to Ink).
+    exist) and edit **Colors** (all 17 theme colors as hex `#RRGGBB`/`#RRGGBBAA`,
+    with live preview on complete values and `#RGB` shorthand normalized on
+    `Enter`, plus a live WCAG contrast ratio for prose text on the editor
+    background) or **Layout** (prose/UI font size, line height, column width,
+    padding, corner radius, literal first-line indent with `Tab` / `2 spaces` /
+    `4 spaces` / `None` presets, and status-bar visibility), plus **Start this
+    theme with focus mode enabled** and **Focus mode non-active line opacity**
+    (0% = fully dimmed, 100% = no dimming).
+  - **New** creates a fresh unsaved theme draft based on the current look.
+  - **Save** writes the theme TOML. For an already-pathed theme it saves
+    directly to that path; for a new/never-pathed theme it opens a native Save
+    As dialog (defaulting to `<config dir>/themes/`). Bundled theme files are
+    never modified.
+  - **Revert** reloads the saved version of the active theme, discarding
+    unsaved previews.
   - Note on honest labels: the `caret` color is stored in theme TOML, but `iced`
     currently draws the text caret using the theme's **Text** color.
 - **Fonts tab**
-  - Choose whether picks apply to the **Prose font** or **UI font**, type a
-    family directly, use the generic **serif** / **sans-serif** / **monospace**
-    buttons, or filter the family list (generic families, then custom `fonts/`
-    families, then installed system families, deduplicated).
-  - **Import font file…** opens a native file dialog (`.ttf`, `.otf`, `.ttc`,
+  - Set the prose **Name** (font family) directly or filter/pick from the family
+    list (custom `fonts/` families and installed system families, deduplicated).
+  - **Import font file...** opens a native file dialog (`.ttf`, `.otf`, `.ttc`,
     `.otc`), validates the font *before* copying anything into
     `<config dir>/fonts/`, and loads it into the running editor immediately.
     Identical bytes reuse the existing file; same-name different-byte files get
@@ -242,25 +262,24 @@ settings (if Find was open behind it, `Esc` closes settings first and a second
     font files into the running editor (startup also loads all font files in
     `fonts/`).
   - Font changes preview live on the theme draft; click **Save** on the Theme
-    tab to persist `font_family` / `ui_font_family` into the theme TOML.
+    tab to persist the prose font family into the theme TOML.
 - **General tab**
-  - **Autosave interval** (1–3600 s), **backups kept per project** (1–10000) and
-    **recent files list limit** (1–5000) validate on every keystroke; valid
-    values save to `config.toml` immediately (changing the autosave interval or
-    backup retention flushes and restarts the autosave worker; lowering the
-    recent limit trims `recent.json`). Invalid input shows a hint and leaves
-    `config.toml` untouched.
+  - **Tab unit** (`Tab character` / `Spaces`) and **Tab size** (1-16) control
+    what `Tab` inserts at the caret (or how selected lines are indented) and how
+    `Shift+Tab` outdents. Values persist in `config.toml`.
   - **Strip first-line indent** sets the default (`strip_indent_in_plain_text`
     in `config.toml`) applied to **newly created or imported** projects. Each
     project's own `.txt` twin is still governed by that project's saved
     `settings.plain_text.strip_indent` setting.
-  - **Smart typography** checkboxes (smart quotes, smart dashes, smart ellipsis,
-    smart guillemets, smart symbols/arrows) and **Quote style** (**Curly “…”** or
-    **Spanish «…»**) apply immediately to subsequent typing and persist in
-    `config.toml` under `[writing]`.
   - **Start in focus mode by default** persists `focus_mode_by_default` in
     `config.toml` immediately. A theme with `[ui] focus_mode = true` also starts
     the session in focus mode.
+  - **Smart typography** checkboxes (smart quotes, smart dashes, smart ellipsis,
+    smart guillemets, smart symbols/arrows) and **Quote style** (**Curly "..."**
+    or **Spanish «...»**) apply immediately to subsequent typing and persist in
+    `config.toml` under `[writing]`.
+  - Autosave and backups run automatically once a manuscript is saved (their
+    tuning values remain in `config.toml` with safe defaults).
 
 ### Focus mode
 
@@ -393,21 +412,21 @@ first_line_indent = "\t"
 ```
 
 Set `theme = "My Paper"` in `<config dir>/config.toml` (or select it in
-**Settings → Theme**) to use it. Use `tuxcriba themes export <name>` or the
-theme editor's **Save** button to get a full starting copy of any built-in theme
-(overriding a built-in name writes `<config dir>/themes/<Name>.toml`, never the
-bundled file). Built-in themes: Ink, Paper, Sepia, Solarized Light, Solarized
+**Settings -> Theme**) to use it. Use `tuxcriba themes export <name>` or the
+theme editor's **Save** button to write a theme TOML (bundled theme files are
+never modified). Built-in themes: Ink, Paper, Sepia, Solarized Light, Solarized
 Dark, High Contrast.
 
 Writing rules live under `[writing]` in `config.toml` (dashes, quotes, quote
-style `curly` or `spanish`, ellipsis, guillemets, symbols) and in **Settings →
+style `curly` or `spanish`, ellipsis, guillemets, symbols) and in **Settings ->
 General**. Literal first-line indent characters come from the theme's
-`typography.first_line_indent` (editable in **Settings → Theme → Layout**).
+`typography.first_line_indent` (editable in **Settings -> Theme -> Layout**).
 Each `.txt` twin is written using that project's `settings.plain_text`
 options (`strip_indent`, `include_folder_titles`, `scene_separator`); the
 `strip_indent_in_plain_text` key in `config.toml` (and its checkbox in
-**Settings → General**) sets the `strip_indent` default for newly created or
-imported projects.
+**Settings -> General**) sets the `strip_indent` default for newly created or
+imported projects. `Tab`/`Shift+Tab` indentation uses `tab_width` and
+`tab_insert_spaces` from `config.toml` (**Settings -> General**).
 
 Focus-mode theme settings live under `[ui]` in a theme TOML:
 
@@ -454,3 +473,17 @@ after (`after-delete`), and refuse to delete if the pre-delete save fails.
   into `fonts/` and manual reload, and General settings for autosave/backups/
   recent limit, new-project plain-text indent default, and smart typography
 - **M6 (done)** — recent files library, focus mode, packaging, icons and docs
+- **M7 (done)** — unsaved-first startup/Save As flow (no `.tux`/`.txt` created
+  until first save), in-editor Replace (`Ctrl+H`, Replace/Replace all, undoable
+  and separator-safe), prose zoom (`Ctrl/Cmd + +`/`-`/`0`, persisted), Tab/Shift+Tab
+  indentation with configurable tab size/unit, and simplified Settings
+  (Theme New/Save/Revert with Save As for new themes, Fonts `Name:` picker,
+  General tab size/unit; autosave/backups/recent tuning stays in `config.toml`)
+- **M8 (planned)** — chapters-only binder ("All" root read-only combined chapter
+  replaces Scrivenings, Inspector drops Status/Label, `.txt` twin/export
+  prose-only)
+- **M9 (planned)** — per-selection font family/size rich spans (design spike
+  first)
+- **M10 (planned)** — Metadata modal (Dictionary + Notes tabs)
+- **M11 (planned)** — English/Spanish spellcheck in Settings + right-click add
+  to dictionary

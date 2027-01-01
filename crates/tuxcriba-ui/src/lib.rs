@@ -7,7 +7,9 @@
 //! with protected scene-break separators. M5 adds the in-app theme editor with
 //! live preview, system/custom font pickers and font importing, and the
 //! general settings dialog. M6 adds the recent files library, focus mode with
-//! non-active line dimming, and application icons.
+//! non-active line dimming, and application icons. M7 adds unsaved in-memory
+//! startup with guarded Save As, replace, zoom, Tab indentation and simplified
+//! theme, font and general settings.
 
 mod editor;
 mod fonts;
@@ -29,15 +31,16 @@ use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{column, container, operation, row, text, text_editor, Space, Stack};
 use iced::{window, Center, Element, Event, Fill, Settings, Subscription, Task};
 use tuxcriba_core::{
-    byte_offset_to_position, count_words, normalize_newlines, position_to_byte_offset,
-    reconcile_edit, search_project, AppConfig, BinderNode, Paths, Project, QuoteStyle, Scrivening,
-    ScriveningScope, SearchHit, TextPosition,
+    byte_offset_to_position, count_words, find_matches, normalize_newlines,
+    position_to_byte_offset, reconcile_edit, search_project, AppConfig, BinderNode, Paths, Project,
+    QuoteStyle, SceneSpan, Scrivening, ScriveningScope, SearchHit, TextPosition,
 };
 use tuxcriba_storage::{
     load_project, recover_project, AutosaveHandle, ProjectStore, RecentFiles, RecoveryOutcome,
     SaveState,
 };
-use tuxcriba_theme::{Theme, ThemeMode, ThemeRegistry};
+use tuxcriba_theme::theme::sanitize_name;
+use tuxcriba_theme::{Theme, ThemeRegistry};
 
 use editor::EditorState;
 use highlight::{format_match, SearchHighlightSettings, SearchHighlighter};
@@ -48,7 +51,7 @@ use panels::{
 use style::{editor_style, font_from_family, iced_theme, surface_container, text_color};
 
 const STATUS_TICK: Duration = Duration::from_millis(400);
-const SEPARATOR_NOTICE: &str = "Scene separators are protected — click inside a scene to edit it";
+const SEPARATOR_NOTICE: &str = "Scene separators are protected - click inside a scene to edit it";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorMode {
@@ -64,13 +67,17 @@ pub enum Message {
     SmartBackspace,
     Undo,
     Redo,
+    IndentTab,
+    OutdentTab,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     Save,
     SaveAs,
     SaveAsPicked(Option<PathBuf>),
     Open,
     OpenPicked(Option<PathBuf>),
     New,
-    NewPicked(Option<PathBuf>),
     CloseRequested(iced::window::Id),
     Tick,
     // Binder
@@ -93,11 +100,15 @@ pub enum Message {
     // Mode & scope
     SetEditorMode(EditorMode),
     SetScriveningScope(ScriveningScope),
-    // Search
+    // Search & replace
     OpenSearch,
+    OpenReplace,
     CloseSearch,
     ToggleSearch,
     SearchQueryChanged(String),
+    ReplaceTextChanged(String),
+    ReplaceCurrent,
+    ReplaceAll,
     SearchCaseToggled,
     SearchNext,
     SearchPrev,
@@ -105,7 +116,7 @@ pub enum Message {
     // Panels
     ToggleBinder,
     ToggleInspector,
-    // Settings & theme editor (M5)
+    // Settings & theme editor (M5, simplified in M7)
     OpenSettings,
     CloseSettings,
     ToggleSettings,
@@ -113,7 +124,6 @@ pub enum Message {
     ThemeSubTabSelected(settings::ThemeSubTab),
     ThemeSelected(String),
     ThemeNameInput(String),
-    ThemeModeSelected(ThemeMode),
     ThemeColorInput(settings::ColorKey, String),
     ThemeColorSubmit(settings::ColorKey),
     ThemeSliderChanged(settings::ThemeSlider, f32),
@@ -122,11 +132,10 @@ pub enum Message {
     FirstLineIndentInput(String),
     FirstLineIndentPreset(settings::IndentPreset),
     ThemeStatusBarToggled(bool),
+    ThemeNew,
     ThemeSave,
-    ThemeSaveAs,
+    ThemeSavePicked(Option<PathBuf>),
     ThemeRevert,
-    ThemeDelete,
-    FontTargetSelected(settings::FontTarget),
     FontFilterChanged(String),
     FontFamilyInputChanged(String),
     FontFamilyPicked(String),
@@ -138,9 +147,8 @@ pub enum Message {
         label: String,
         result: Result<(), iced::font::Error>,
     },
-    AutosaveSecondsInput(String),
-    BackupRetentionInput(String),
-    RecentFilesLimitInput(String),
+    TabUnitSelected(bool),
+    TabSizeInput(String),
     StripIndentDefaultToggled(bool),
     WritingToggleSet(settings::WritingToggle, bool),
     QuoteStyleSelected(QuoteStyle),
@@ -159,6 +167,15 @@ pub enum Message {
     LibraryRemoveIndex(usize),
     LibraryOpenDialog,
     LibraryNewDialog,
+}
+
+#[derive(Debug, Clone)]
+enum PendingAction {
+    New,
+    OpenPath(PathBuf),
+    OpenLibraryIndex(usize),
+    LibraryOpenDialog,
+    CloseWindow(iced::window::Id),
 }
 
 pub struct State {
@@ -184,11 +201,14 @@ pub struct State {
     show_binder: bool,
     show_inspector: bool,
     search_open: bool,
+    replace_open: bool,
+    replace_text: String,
     search_query: String,
     case_sensitive: bool,
     search_hits: Vec<SearchHit>,
     search_index: Option<usize>,
     pending_delete_id: Option<String>,
+    pending_after_save: Option<PendingAction>,
     settings: settings::SettingsUiState,
     loaded_font_paths: Vec<PathBuf>,
     focus_mode: bool,
@@ -199,9 +219,12 @@ pub struct State {
 /// project file to open on startup.
 pub fn run(paths: Paths, initial_file: Option<PathBuf>) -> iced::Result {
     let config = AppConfig::load(&paths.config_file()).unwrap_or_default();
-    let theme = ThemeRegistry::with_user_dir(&paths.themes_dir())
+    let mut theme = ThemeRegistry::with_user_dir(&paths.themes_dir())
         .map(|registry| registry.get_or_default(&config.theme).clone())
         .unwrap_or_default();
+    if let Some(size) = config.editor_font_size {
+        theme.typography.font_size = size.clamp(8.0, 48.0);
+    }
 
     let mut settings = Settings {
         default_font: font_from_family(&theme.typography.font_family),
@@ -277,6 +300,41 @@ fn global_key_event(
             || physical_key == key::Physical::Code(key::Code::Comma))
     {
         return Some(Message::OpenSettings);
+    }
+    if modifiers.command()
+        && !modifiers.alt()
+        && !modifiers.shift()
+        && key.to_latin(physical_key) == Some('h')
+    {
+        return Some(Message::OpenReplace);
+    }
+    if modifiers.command() && !modifiers.alt() {
+        let code = match physical_key {
+            key::Physical::Code(code) => Some(code),
+            _ => None,
+        };
+        let latin = key.to_latin(physical_key);
+        if latin == Some('=')
+            || latin == Some('+')
+            || matches!(code, Some(key::Code::Equal) | Some(key::Code::NumpadAdd))
+        {
+            return Some(Message::ZoomIn);
+        }
+        if !modifiers.shift() {
+            if latin == Some('-')
+                || matches!(
+                    code,
+                    Some(key::Code::Minus) | Some(key::Code::NumpadSubtract)
+                )
+            {
+                return Some(Message::ZoomOut);
+            }
+            if latin == Some('0')
+                || matches!(code, Some(key::Code::Digit0) | Some(key::Code::Numpad0))
+            {
+                return Some(Message::ZoomReset);
+            }
+        }
     }
     if !modifiers.command() && !modifiers.alt() {
         if key == Key::Named(key::Named::Escape) {
@@ -359,22 +417,26 @@ fn init_state(
     paths.ensure_dirs()?;
     let config = AppConfig::load(&paths.config_file())?;
     let registry = ThemeRegistry::with_user_dir(&paths.themes_dir())?;
-    let theme = registry.get_or_default(&config.theme).clone();
+    let mut theme = registry.get_or_default(&config.theme).clone();
+    if let Some(size) = config.editor_font_size {
+        theme.typography.font_size = size.clamp(8.0, 48.0);
+    }
     let mut recent = RecentFiles::load(&paths.recent_file())?;
     recent.refresh_missing();
 
-    let target = match initial_file {
-        Some(path) => path,
-        None => recent
+    // Never create an Untitled.tux on startup: open the explicit CLI file or
+    // the most recent surviving manuscript when present, otherwise start with
+    // an empty unsaved in-memory project.
+    let target = initial_file.or_else(|| {
+        recent
             .entries
             .iter()
-            .find(|e| !e.missing)
+            .find(|e| !e.missing && e.path.is_file())
             .map(|e| e.path.clone())
-            .unwrap_or_else(|| paths.root().join("Untitled.tux")),
-    };
+    });
 
     let mut state = State::new(paths, config, theme);
-    if target.is_file() {
+    if let Some(target) = target.filter(|t| t.is_file()) {
         let outcome = recover_project(&target, &state.paths, &state.config)?;
         state.notice = recovery_notice(&outcome);
         let (project, report) = load_project(&target)?;
@@ -385,18 +447,6 @@ fn init_state(
                 None => note,
             });
         }
-        load_into_state(&mut state, project, target)?;
-    } else {
-        let mut project = Project::new(
-            target
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Untitled".into()),
-        );
-        project.settings.plain_text.strip_indent = state.config.strip_indent_in_plain_text;
-        let store = ProjectStore::new(&target, state.paths.clone(), state.config.clone());
-        store.save(&project, "initial")?;
         load_into_state(&mut state, project, target)?;
     }
     Ok(state)
@@ -459,8 +509,12 @@ pub(crate) fn inspector_target_id(
 }
 
 impl State {
-    fn new(paths: Paths, config: AppConfig, theme: Theme) -> Self {
-        let project = Project::new("Untitled");
+    fn new(paths: Paths, config: AppConfig, mut theme: Theme) -> Self {
+        let mut project = Project::new("Untitled");
+        project.settings.plain_text.strip_indent = config.strip_indent_in_plain_text;
+        if let Some(size) = config.editor_font_size {
+            theme.typography.font_size = size.clamp(8.0, 48.0);
+        }
         let (active_doc_id, body, synopsis) = project
             .documents()
             .next()
@@ -494,11 +548,14 @@ impl State {
             show_binder: true,
             show_inspector: true,
             search_open: false,
+            replace_open: false,
+            replace_text: String::new(),
             search_query: String::new(),
             case_sensitive: false,
             search_hits: Vec::new(),
             search_index: None,
             pending_delete_id: None,
+            pending_after_save: None,
             settings: settings_state,
             loaded_font_paths,
             focus_mode,
@@ -733,6 +790,153 @@ impl State {
         }
     }
 
+    /// Apply non-overlapping byte-range edits on the current view as one undo
+    /// step, writing changes back to scene bodies. Scrivenings separators are
+    /// never modified: edits crossing separator boundaries are dropped and
+    /// Scrivenings edits carry exact per-scene before/after body snapshots.
+    fn apply_prose_range_edits(&mut self, edits: Vec<editor::RangeEdit>) -> bool {
+        let clean: Vec<editor::RangeEdit> = edits
+            .into_iter()
+            .map(|e| editor::RangeEdit {
+                start: e.start,
+                end: e.end,
+                insert: normalize_newlines(&e.insert).replace('\0', ""),
+            })
+            .collect();
+        match self.mode {
+            EditorMode::Scene => {
+                let text = self.editor.text();
+                let normalized = editor::normalize_range_edits(&text, &clean);
+                if normalized.is_empty() {
+                    return false;
+                }
+                if self.editor.apply_range_edits(&normalized) {
+                    self.clear_separator_notice();
+                    self.sync_current_view();
+                    true
+                } else {
+                    false
+                }
+            }
+            EditorMode::Scrivenings => {
+                self.sync_current_view();
+                let spans = &self.scrivening.spans;
+                let mut local_by_span: Vec<Vec<editor::RangeEdit>> = vec![Vec::new(); spans.len()];
+                let mut any = false;
+                for edit in clean {
+                    if let Some(idx) = spans
+                        .iter()
+                        .position(|s| s.start <= edit.start && edit.end <= s.end)
+                    {
+                        if edit.start == edit.end && edit.insert.is_empty() {
+                            continue;
+                        }
+                        local_by_span[idx].push(editor::RangeEdit {
+                            start: edit.start - spans[idx].start,
+                            end: edit.end - spans[idx].start,
+                            insert: edit.insert,
+                        });
+                        any = true;
+                    }
+                }
+                if !any {
+                    return false;
+                }
+                let mut before_scenes = Vec::with_capacity(spans.len());
+                let mut new_scenes = Vec::with_capacity(spans.len());
+                for (idx, span) in spans.iter().enumerate() {
+                    let old_body = self.scrivening.text[span.start..span.end].to_string();
+                    let normalized = editor::normalize_range_edits(&old_body, &local_by_span[idx]);
+                    let new_body = if normalized.is_empty() {
+                        old_body.clone()
+                    } else {
+                        editor::apply_edits_to_string(&old_body, &normalized)
+                    };
+                    before_scenes.push((span.doc_id.clone(), old_body));
+                    new_scenes.push((span.doc_id.clone(), new_body));
+                }
+                let new_text =
+                    Scrivening::compose(new_scenes.iter().map(|(id, b)| (id.as_str(), b.as_str())))
+                        .text;
+                if new_text == self.editor.text() {
+                    return false;
+                }
+                if !self
+                    .editor
+                    .apply_scene_bodies(&new_text, before_scenes, new_scenes.clone())
+                {
+                    return false;
+                }
+                let mut changed = false;
+                {
+                    let mut project = lock_project(&self.project);
+                    for (doc_id, body) in &new_scenes {
+                        if let Some(doc) = project.document_mut(doc_id) {
+                            if doc.body != *body {
+                                doc.body = body.clone();
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        project.touch();
+                    }
+                }
+                let recomposed = {
+                    let project = lock_project(&self.project);
+                    Scrivening::compose_from_project(&project, &self.scope)
+                };
+                self.scrivening = recomposed;
+                if self.scrivening.text == new_text {
+                    self.clear_separator_notice();
+                    if changed {
+                        self.mark_dirty();
+                    }
+                    self.refresh_counts();
+                    self.refresh_search_if_open();
+                } else {
+                    let offset = self.editor.cursor_offset();
+                    self.rebuild_scrivening(None, Some(offset));
+                }
+                changed
+            }
+        }
+    }
+
+    fn apply_tab_indent(&mut self, outdent: bool) {
+        let text = self.editor.text();
+        let selection = self.editor.selected_byte_range();
+        let caret = self.editor.cursor_offset();
+        let allowed_spans: Option<Vec<(usize, usize)>> = match self.mode {
+            EditorMode::Scene => None,
+            EditorMode::Scrivenings => Some(
+                self.scrivening
+                    .spans
+                    .iter()
+                    .map(|s| (s.start, s.end))
+                    .collect(),
+            ),
+        };
+        let edits = if outdent {
+            editor::outdent_range_edits(
+                &text,
+                selection,
+                caret,
+                self.config.tab_width,
+                allowed_spans.as_deref(),
+            )
+        } else {
+            editor::indent_range_edits(
+                &text,
+                selection,
+                caret,
+                &self.config.tab_unit(),
+                allowed_spans.as_deref(),
+            )
+        };
+        self.apply_prose_range_edits(edits);
+    }
+
     fn undo_or_redo(&mut self, is_undo: bool) {
         let did = if is_undo {
             self.editor.undo()
@@ -745,6 +949,37 @@ impl State {
         match self.mode {
             EditorMode::Scene => self.sync_current_view(),
             EditorMode::Scrivenings => {
+                if let Some(bodies) = self.editor.scene_bodies().map(|b| b.to_vec()) {
+                    let mut changed = false;
+                    {
+                        let mut project = lock_project(&self.project);
+                        for (doc_id, body) in &bodies {
+                            if let Some(doc) = project.document_mut(doc_id) {
+                                if doc.body != *body {
+                                    doc.body = body.clone();
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            project.touch();
+                        }
+                    }
+                    let recomposed = {
+                        let project = lock_project(&self.project);
+                        Scrivening::compose_from_project(&project, &self.scope)
+                    };
+                    self.scrivening = recomposed;
+                    if self.scrivening.text == self.editor.text() {
+                        self.clear_separator_notice();
+                        if changed {
+                            self.mark_dirty();
+                        }
+                        self.refresh_counts();
+                        self.refresh_search_if_open();
+                        return;
+                    }
+                }
                 let after_text = self.editor.text();
                 if after_text == self.scrivening.text {
                     self.refresh_counts();
@@ -833,6 +1068,7 @@ fn load_into_state(
     state.startup_error = None;
     state.pending_delete_id = None;
     state.search_open = false;
+    state.replace_open = false;
     state.search_query.clear();
     state.search_hits.clear();
     state.search_index = None;
@@ -847,6 +1083,31 @@ fn load_into_state(
     recent.save(&state.paths.recent_file())?;
 
     state.tux_path = Some(tux_path.clone());
+    let store = ProjectStore::new(tux_path, state.paths.clone(), state.config.clone());
+    state.autosave = Some(AutosaveHandle::spawn(
+        store,
+        Arc::clone(&state.project),
+        state.config.clone(),
+    ));
+    Ok(())
+}
+
+/// Attach a newly written `.tux` path to the *current* in-memory session after
+/// Save / Save As without reloading the project or resetting editor text,
+/// cursor, selection, mode or undo history. Records the recent entry and starts
+/// autosave for the new path.
+fn attach_saved_project_path(
+    state: &mut State,
+    project: &Project,
+    tux_path: PathBuf,
+) -> tuxcriba_storage::Result<()> {
+    state.flush_autosave();
+    let mut recent = RecentFiles::load(&state.paths.recent_file()).unwrap_or_default();
+    recent.record(project, &tux_path, state.config.recent_files_limit)?;
+    recent.save(&state.paths.recent_file())?;
+
+    state.tux_path = Some(tux_path.clone());
+    state.save_state = SaveState::Clean;
     let store = ProjectStore::new(tux_path, state.paths.clone(), state.config.clone());
     state.autosave = Some(AutosaveHandle::spawn(
         store,
@@ -907,13 +1168,17 @@ fn is_background_message(message: &Message) -> bool {
         | Message::SmartBackspace
         | Message::Undo
         | Message::Redo
+        | Message::IndentTab
+        | Message::OutdentTab
+        | Message::ZoomIn
+        | Message::ZoomOut
+        | Message::ZoomReset
         | Message::Save
         | Message::SaveAs
         | Message::SaveAsPicked(_)
         | Message::Open
         | Message::OpenPicked(_)
         | Message::New
-        | Message::NewPicked(_)
         | Message::NewScene
         | Message::NewFolder
         | Message::MoveNodeUp
@@ -933,8 +1198,12 @@ fn is_background_message(message: &Message) -> bool {
         | Message::ToggleBinder
         | Message::ToggleInspector
         | Message::OpenSearch
+        | Message::OpenReplace
         | Message::ToggleSearch
         | Message::SearchQueryChanged(_)
+        | Message::ReplaceTextChanged(_)
+        | Message::ReplaceCurrent
+        | Message::ReplaceAll
         | Message::SearchCaseToggled
         | Message::SearchNext
         | Message::SearchPrev
@@ -950,7 +1219,14 @@ fn is_background_message(message: &Message) -> bool {
 
 fn update(state: &mut State, message: Message) -> Task<Message> {
     if (state.settings.open || state.library.open) && is_background_message(&message) {
-        return Task::none();
+        // A Save As prompt opened to protect unsaved work before a pending
+        // action (e.g. Library open -> Open entry) must still be answered
+        // while that modal is open.
+        let pending_save_reply =
+            matches!(message, Message::SaveAsPicked(_)) && state.pending_after_save.is_some();
+        if !pending_save_reply {
+            return Task::none();
+        }
     }
     let indent = state.theme.typography.first_line_indent.clone();
 
@@ -987,6 +1263,14 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             };
             state.apply_prose_actions(actions);
         }
+        Message::IndentTab => {
+            state.apply_tab_indent(false);
+            return Task::none();
+        }
+        Message::OutdentTab => {
+            state.apply_tab_indent(true);
+            return Task::none();
+        }
         Message::SmartBackspace => {
             let (before, _) = state.editor.line_context();
             let actions = if state.editor.has_selection() {
@@ -1004,24 +1288,38 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                     state.notice = Some(e);
                 }
             } else {
-                return pick_save_as();
+                state.pending_after_save = None;
+                return pick_save_as(state);
             }
         }
-        Message::SaveAs => return pick_save_as(),
+        Message::SaveAs => {
+            state.pending_after_save = None;
+            return pick_save_as(state);
+        }
         Message::Open => return pick_open(),
-        Message::New => return pick_new_path(),
+        Message::New => return guard_unsaved_before(state, PendingAction::New),
         Message::SaveAsPicked(Some(path)) => {
             state.sync_current_view();
             state.flush_autosave();
+            let mut path = path;
+            if path.extension().and_then(|e| e.to_str()) != Some("tux") {
+                path.set_extension("tux");
+            }
             let project = {
                 let guard = lock_project(&state.project);
                 guard.clone()
             };
+            let pending = state.pending_after_save.take();
             match ProjectStore::new(&path, state.paths.clone(), state.config.clone())
                 .save(&project, "manual")
             {
-                Ok(_) => match load_into_state(state, project, path.clone()) {
-                    Ok(()) => state.notice = Some(format!("Saved to {}", path.display())),
+                Ok(_) => match attach_saved_project_path(state, &project, path.clone()) {
+                    Ok(()) => {
+                        if let Some(action) = pending {
+                            return run_pending_action(state, action);
+                        }
+                        state.notice = Some(format!("Saved to {}", path.display()));
+                    }
                     Err(e) => {
                         ensure_autosave(state);
                         state.notice = Some(e.to_string());
@@ -1034,39 +1332,28 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::OpenPicked(Some(path)) => {
-            let _ = open_project_path(state, path);
-        }
-        Message::NewPicked(Some(path)) => {
-            state.sync_current_view();
-            let title = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Untitled".into());
-            let mut project = Project::new(title);
-            project.settings.plain_text.strip_indent = state.config.strip_indent_in_plain_text;
-            match ProjectStore::new(&path, state.paths.clone(), state.config.clone())
-                .save(&project, "initial")
-                .and_then(|_| load_into_state(state, project, path))
-            {
-                Ok(()) => state.notice = None,
-                Err(e) => {
-                    ensure_autosave(state);
-                    state.notice = Some(e.to_string());
-                }
-            }
+            return guard_unsaved_before(state, PendingAction::OpenPath(path));
         }
         Message::CloseRequested(id) => {
-            state.sync_current_view();
-            state.flush_autosave();
-            return iced::window::close(id);
+            if has_unsaved_unstored_content(state) {
+                state.pending_after_save = Some(PendingAction::CloseWindow(id));
+                return pick_save_as(state);
+            }
+            state.pending_after_save = None;
+            return run_pending_action(state, PendingAction::CloseWindow(id));
         }
+        Message::SaveAsPicked(None) => {
+            if state.pending_after_save.take().is_some() {
+                state.notice = Some("Save cancelled - nothing was closed or replaced".to_string());
+            }
+        }
+        Message::OpenPicked(None) => {}
+
         Message::Tick => {
             if let Some(autosave) = &state.autosave {
                 state.save_state = autosave.state();
             }
         }
-        Message::SaveAsPicked(None) | Message::OpenPicked(None) | Message::NewPicked(None) => {}
 
         // ---- Binder ----
         Message::SelectNode(id) => {
@@ -1220,11 +1507,15 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 return Task::none();
             };
             state.sync_current_view();
-            if let Err(e) = save_project_now(state, "before-delete") {
-                state.notice = Some(format!(
-                    "Delete cancelled — could not save safety backup: {e}"
-                ));
-                return Task::none();
+            if state.tux_path.is_some() {
+                if let Err(e) = save_project_now(state, "before-delete") {
+                    state.notice = Some(format!(
+                        "Delete cancelled - could not save safety backup: {e}"
+                    ));
+                    return Task::none();
+                }
+            } else {
+                state.mark_dirty();
             }
 
             let prev_active = state.active_doc_id.clone();
@@ -1282,9 +1573,13 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             state.refresh_counts();
             state.refresh_search_if_open();
-            if let Err(e) = save_project_now(state, "after-delete") {
+            if state.tux_path.is_some() {
+                if let Err(e) = save_project_now(state, "after-delete") {
+                    state.mark_dirty();
+                    state.notice = Some(format!("Deleted, but saving failed: {e}"));
+                }
+            } else {
                 state.mark_dirty();
-                state.notice = Some(format!("Deleted, but saving failed: {e}"));
             }
         }
 
@@ -1389,9 +1684,16 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
 
         // ---- Search ----
         Message::OpenSearch => return open_search(state),
+        Message::OpenReplace => {
+            state.search_open = true;
+            state.replace_open = true;
+            state.refresh_search();
+            return operation::focus(SEARCH_INPUT_ID);
+        }
         Message::ToggleSearch => {
             if state.search_open {
                 state.search_open = false;
+                state.replace_open = false;
                 return operation::focus(PROSE_EDITOR_ID);
             }
             return open_search(state);
@@ -1408,6 +1710,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             if state.search_open {
                 state.search_open = false;
+                state.replace_open = false;
                 return operation::focus(PROSE_EDITOR_ID);
             }
             if state.focus_mode {
@@ -1455,6 +1758,15 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             return operation::focus(PROSE_EDITOR_ID);
         }
+        Message::ReplaceTextChanged(value) => state.replace_text = value,
+        Message::ReplaceCurrent => {
+            replace_current(state);
+            return Task::none();
+        }
+        Message::ReplaceAll => {
+            replace_all(state);
+            return Task::none();
+        }
 
         // ---- Panels ----
         Message::ToggleBinder => {
@@ -1476,6 +1788,19 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::ToggleFocusMode => {
             state.focus_mode = !state.focus_mode;
             return operation::focus(PROSE_EDITOR_ID);
+        }
+        Message::ZoomIn | Message::ZoomOut | Message::ZoomReset => {
+            let current = state.theme.typography.font_size;
+            let next = match message {
+                Message::ZoomIn => (current + 1.0).round().clamp(8.0, 48.0),
+                Message::ZoomOut => (current - 1.0).round().clamp(8.0, 48.0),
+                _ => Theme::default().typography.font_size.clamp(8.0, 48.0),
+            };
+            state
+                .settings
+                .set_slider(settings::ThemeSlider::FontSize, next, &mut state.theme);
+            sync_editor_font_size_config(state);
+            return Task::none();
         }
 
         // ---- Settings & theme editor (M5) ----
@@ -1499,6 +1824,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.settings.theme_sub_tab = sub;
         }
         Message::ThemeSelected(name) => {
+            state.config.editor_font_size = None;
             let _ = state.settings.select_theme(
                 &name,
                 &mut state.theme,
@@ -1510,7 +1836,6 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::ThemeNameInput(value) => state.settings.set_name_input(value),
-        Message::ThemeModeSelected(mode) => state.settings.set_mode(mode, &mut state.theme),
         Message::ThemeColorInput(key, value) => {
             state.settings.set_color_input(key, value, &mut state.theme);
         }
@@ -1519,11 +1844,26 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::ThemeSliderChanged(kind, value) => {
             state.settings.set_slider(kind, value, &mut state.theme);
+            if kind == settings::ThemeSlider::FontSize {
+                sync_editor_font_size_config(state);
+            }
         }
         Message::FontSizeInputChanged(value) => {
-            state.settings.set_font_size_input(value, &mut state.theme);
+            state
+                .settings
+                .set_font_size_input(value.clone(), &mut state.theme);
+            if value
+                .trim()
+                .parse::<f32>()
+                .is_ok_and(|v| v.is_finite() && (8.0..=48.0).contains(&v))
+            {
+                sync_editor_font_size_config(state);
+            }
         }
-        Message::FontSizeSubmitted => state.settings.submit_font_size(&mut state.theme),
+        Message::FontSizeSubmitted => {
+            state.settings.submit_font_size(&mut state.theme);
+            sync_editor_font_size_config(state);
+        }
         Message::FirstLineIndentInput(value) => {
             state.settings.set_indent_input(value, &mut state.theme);
         }
@@ -1536,34 +1876,68 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 .set_status_bar_visible(visible, &mut state.theme);
         }
         Message::ThemeSave => {
-            let _ = state
-                .settings
-                .save_theme(&state.paths, &mut state.theme, &mut state.config);
+            let name = match state.settings.validated_theme_name() {
+                Ok(name) => name,
+                Err(msg) => {
+                    state.settings.status = Some(msg);
+                    return Task::none();
+                }
+            };
+            if let Some(path) = state.settings.theme_file_path.clone() {
+                let _ = state.settings.save_theme_to(
+                    &path,
+                    &mut state.theme,
+                    &mut state.config,
+                    &state.paths,
+                );
+                return Task::none();
+            }
+            let themes_dir = state.paths.themes_dir();
+            let file_name = format!("{}.toml", sanitize_name(&name));
+            return Task::perform(
+                async move {
+                    rfd::FileDialog::new()
+                        .add_filter("Theme TOML", &["toml"])
+                        .set_directory(themes_dir)
+                        .set_file_name(file_name)
+                        .save_file()
+                },
+                Message::ThemeSavePicked,
+            );
         }
-        Message::ThemeSaveAs => {
-            let _ = state
+        Message::ThemeSavePicked(picked) => {
+            let Some(mut path) = picked else {
+                return Task::none();
+            };
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+            {
+                path.set_extension("toml");
+            }
+            let _ = state.settings.save_theme_to(
+                &path,
+                &mut state.theme,
+                &mut state.config,
+                &state.paths,
+            );
+            return Task::none();
+        }
+        Message::ThemeNew => {
+            state
                 .settings
-                .save_theme_as(&state.paths, &mut state.theme, &mut state.config);
+                .new_theme_draft(&mut state.theme, &state.paths);
         }
         Message::ThemeRevert => {
             let _ = state
                 .settings
                 .revert_theme(&state.paths, &mut state.theme, &mut state.config);
+            state.config.editor_font_size = Some(state.theme.typography.font_size);
+            let _ = state.config.save(&state.paths.config_file());
             if state.theme.ui.focus_mode {
                 state.focus_mode = true;
             }
-        }
-        Message::ThemeDelete => {
-            let _ = state
-                .settings
-                .delete_theme(&state.paths, &mut state.theme, &mut state.config);
-            if state.theme.ui.focus_mode {
-                state.focus_mode = true;
-            }
-        }
-        Message::FontTargetSelected(target) => {
-            state.settings.set_font_target(target);
-            return operation::focus(settings::FONT_FAMILY_INPUT_ID);
         }
         Message::FontFilterChanged(value) => state.settings.font_filter = value,
         Message::FontFamilyInputChanged(value) => {
@@ -1600,14 +1974,15 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             return Task::none();
         }
-        Message::AutosaveSecondsInput(value) => {
-            apply_general_number(state, settings::GeneralNumberField::AutosaveSeconds, value);
+        Message::TabUnitSelected(spaces) => {
+            state
+                .settings
+                .set_tab_insert_spaces(spaces, &mut state.config, &state.paths);
         }
-        Message::BackupRetentionInput(value) => {
-            apply_general_number(state, settings::GeneralNumberField::BackupRetention, value);
-        }
-        Message::RecentFilesLimitInput(value) => {
-            apply_general_number(state, settings::GeneralNumberField::RecentFilesLimit, value);
+        Message::TabSizeInput(value) => {
+            state
+                .settings
+                .set_tab_width_input(value, &mut state.config, &state.paths);
         }
         Message::StripIndentDefaultToggled(enabled) => {
             state
@@ -1690,16 +2065,12 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::LibraryOpenDialog => {
             if state.library.open {
-                state.library.close();
-                state.library.status = None;
-                return pick_open();
+                return guard_unsaved_before(state, PendingAction::LibraryOpenDialog);
             }
         }
         Message::LibraryNewDialog => {
             if state.library.open {
-                state.library.close();
-                state.library.status = None;
-                return pick_new_path();
+                return guard_unsaved_before(state, PendingAction::New);
             }
         }
     }
@@ -1724,6 +2095,15 @@ fn open_library(state: &mut State) -> Task<Message> {
 /// Open a `.tux` manuscript path from the library, flushing the current
 /// project's autosave first. Never creates a missing file.
 fn open_library_entry(state: &mut State, index: usize) -> Task<Message> {
+    if !state.library.open {
+        return Task::none();
+    }
+    guard_unsaved_before(state, PendingAction::OpenLibraryIndex(index))
+}
+
+/// Open a `.tux` manuscript from the library without re-running the unsaved
+/// prompt (already handled by `guard_unsaved_before` before calling this).
+fn open_library_entry_now(state: &mut State, index: usize) -> Task<Message> {
     if !state.library.open {
         return Task::none();
     }
@@ -1808,30 +2188,236 @@ fn close_settings(state: &mut State) -> Task<Message> {
     operation::focus(PROSE_EDITOR_ID)
 }
 
-fn apply_general_number(state: &mut State, field: settings::GeneralNumberField, value: String) {
-    match state
-        .settings
-        .set_general_number(field, value, &mut state.config, &state.paths)
+fn sync_editor_font_size_config(state: &mut State) {
+    let size = state.theme.typography.font_size.clamp(8.0, 48.0);
+    state.config.editor_font_size = Some(size);
+    if let Err(e) = state.config.save(&state.paths.config_file()) {
+        state.notice = Some(format!("Could not save font size to config.toml: {e}"));
+    }
+}
+
+fn current_view_spans(state: &State) -> Option<Vec<SceneSpan>> {
+    match state.mode {
+        EditorMode::Scene => None,
+        EditorMode::Scrivenings => Some(state.scrivening.spans.clone()),
+    }
+}
+
+/// Matches of `query` in `text` that lie entirely inside a scene body when
+/// `spans` is provided (Scrivenings), so separators are never matched.
+pub(crate) fn view_matches(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    spans: Option<&[SceneSpan]>,
+) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    find_matches(text, query, case_sensitive)
+        .into_iter()
+        .filter(|(s, e)| {
+            spans.is_none_or(|spans| spans.iter().any(|span| span.start <= *s && *e <= span.end))
+        })
+        .collect()
+}
+
+fn select_view_range(state: &mut State, start: usize, end: usize) {
+    let text = state.editor.text();
+    let s = byte_offset_to_position(&text, start.min(text.len()));
+    let e = byte_offset_to_position(&text, end.min(text.len()));
+    state.editor.select_range(editor_pos(s), editor_pos(e));
+}
+
+fn replace_current(state: &mut State) {
+    let query = state.search_query.clone();
+    if query.is_empty() {
+        state.notice = Some("Type a search query before replacing".into());
+        return;
+    }
+    let replacement = state.replace_text.clone();
+    if query == replacement {
+        state.notice = Some("Replacement text is identical to search text".into());
+        return;
+    }
+    let text = state.editor.text();
+    let spans = current_view_spans(state);
+    let matches = view_matches(&text, &query, state.case_sensitive, spans.as_deref());
+    if matches.is_empty() {
+        state.notice = Some("No matches in the current view".into());
+        return;
+    }
+    let chosen = match state.editor.selected_byte_range() {
+        Some(sel) if matches.contains(&sel) => sel,
+        _ => {
+            let caret = state.editor.cursor_offset();
+            matches
+                .iter()
+                .copied()
+                .find(|(s, _)| *s >= caret)
+                .unwrap_or(matches[0])
+        }
+    };
+    let applied = state.apply_prose_range_edits(vec![editor::RangeEdit {
+        start: chosen.0,
+        end: chosen.1,
+        insert: replacement,
+    }]);
+    if !applied {
+        state.notice = Some("Nothing replaced in the current view".into());
+        return;
+    }
+    state.clear_separator_notice();
+    state.refresh_search();
+    let new_text = state.editor.text();
+    let next_spans = current_view_spans(state);
+    let remaining = view_matches(
+        &new_text,
+        &query,
+        state.case_sensitive,
+        next_spans.as_deref(),
+    );
+    if let Some(&(s, e)) = remaining
+        .iter()
+        .find(|(s, _)| *s >= chosen.0)
+        .or_else(|| remaining.first())
     {
-        settings::ConfigApply::Invalid | settings::ConfigApply::Unchanged => {}
-        settings::ConfigApply::Saved {
-            restart_autosave,
-            trim_recent,
-        } => {
-            if restart_autosave && state.autosave.is_some() {
-                state.flush_autosave();
-                ensure_autosave(state);
-            }
-            if trim_recent {
-                if let Ok(mut recent) = RecentFiles::load(&state.paths.recent_file()) {
-                    recent.entries.truncate(state.config.recent_files_limit);
-                    if let Err(e) = recent.save(&state.paths.recent_file()) {
-                        tracing::warn!(error = %e, "could not trim recent files list");
-                    }
-                }
-            }
+        select_view_range(state, s, e);
+    }
+    state.notice = Some("Replaced 1 occurrence".into());
+}
+
+fn replace_all(state: &mut State) {
+    let query = state.search_query.clone();
+    if query.is_empty() {
+        state.notice = Some("Type a search query before replacing".into());
+        return;
+    }
+    let replacement = state.replace_text.clone();
+    if query == replacement {
+        state.notice = Some("Replacement text is identical to search text".into());
+        return;
+    }
+    let text = state.editor.text();
+    let spans = current_view_spans(state);
+    let matches = view_matches(&text, &query, state.case_sensitive, spans.as_deref());
+    let count = matches.len();
+    if count == 0 {
+        state.notice = Some("No matches in the current view".into());
+        return;
+    }
+    let edits: Vec<editor::RangeEdit> = matches
+        .into_iter()
+        .map(|(start, end)| editor::RangeEdit {
+            start,
+            end,
+            insert: replacement.clone(),
+        })
+        .collect();
+    if state.apply_prose_range_edits(edits) {
+        state.clear_separator_notice();
+        state.refresh_search();
+        state.notice = Some(format!("Replaced {count} occurrence(s)"));
+    }
+}
+
+fn has_unsaved_unstored_content(state: &State) -> bool {
+    if state.tux_path.is_some() {
+        return false;
+    }
+    if matches!(state.save_state, SaveState::Dirty | SaveState::Error(_))
+        || state.editor.can_undo()
+        || !state.editor.text().trim().is_empty()
+    {
+        return true;
+    }
+    let project = lock_project(&state.project);
+    let any_body = project
+        .documents()
+        .any(|d| !d.body.is_empty() || !d.synopsis.is_empty());
+    any_body
+}
+
+fn guard_unsaved_before(state: &mut State, action: PendingAction) -> Task<Message> {
+    if has_unsaved_unstored_content(state) {
+        state.pending_after_save = Some(action);
+        pick_save_as(state)
+    } else {
+        run_pending_action(state, action)
+    }
+}
+
+fn run_pending_action(state: &mut State, action: PendingAction) -> Task<Message> {
+    state.pending_after_save = None;
+    match action {
+        PendingAction::New => {
+            reset_to_unsaved_project(state);
+            state.settings.close();
+            state.library.close();
+            state.library.status = None;
+            state.notice = Some("New unsaved manuscript - press Ctrl+S or Save to save it".into());
+            operation::focus(PROSE_EDITOR_ID)
+        }
+        PendingAction::OpenPath(path) => {
+            let _ = open_project_path(state, path);
+            operation::focus(PROSE_EDITOR_ID)
+        }
+        PendingAction::OpenLibraryIndex(index) => open_library_entry_now(state, index),
+        PendingAction::LibraryOpenDialog => {
+            state.library.close();
+            state.library.status = None;
+            pick_open()
+        }
+        PendingAction::CloseWindow(id) => {
+            state.sync_current_view();
+            state.flush_autosave();
+            iced::window::close(id)
         }
     }
+}
+
+/// Switch to a fresh empty unsaved in-memory project without writing any files.
+fn reset_to_unsaved_project(state: &mut State) {
+    state.sync_current_view();
+    state.flush_autosave();
+
+    let mut project = Project::new("Untitled");
+    project.settings.plain_text.strip_indent = state.config.strip_indent_in_plain_text;
+    let (active_doc_id, body, synopsis) = project
+        .documents()
+        .next()
+        .map(|d| (d.id.clone(), d.body.clone(), d.synopsis.clone()))
+        .unwrap_or_default();
+    let scrivening = Scrivening::compose_from_project(&project, &ScriveningScope::Manuscript);
+
+    state.title = project.title.clone();
+    state.tux_path = None;
+    state.autosave = None;
+    state.active_doc_id = active_doc_id.clone();
+    state.selected_node_id = if active_doc_id.is_empty() {
+        None
+    } else {
+        Some(active_doc_id)
+    };
+    state.mode = EditorMode::Scene;
+    state.scope = ScriveningScope::Manuscript;
+    state.scrivening = scrivening;
+    state.editor = EditorState::from_text(&body);
+    state.synopsis = text_editor::Content::with_text(&synopsis);
+    state.words = count_words(&body);
+    state.chars = body.chars().count();
+    state.save_state = SaveState::Clean;
+    state.pending_delete_id = None;
+    state.pending_after_save = None;
+    state.search_open = false;
+    state.replace_open = false;
+    state.search_query.clear();
+    state.search_hits.clear();
+    state.search_index = None;
+    state.startup_error = None;
+
+    let mut shared = lock_project(&state.project);
+    *shared = project;
 }
 
 fn handle_font_file_picked(state: &mut State, picked: Option<PathBuf>) -> Task<Message> {
@@ -1861,7 +2447,7 @@ fn handle_font_file_picked(state: &mut State, picked: Option<PathBuf>) -> Task<M
                 .unwrap_or_else(|| "font".into());
             let path = imported.path.clone();
             state.loaded_font_paths.push(path.clone());
-            state.settings.status = Some(format!("Loading font {label}…"));
+            state.settings.status = Some(format!("Loading font {label}..."));
             iced::font::load(imported.bytes).map(move |result| Message::FontLoaded {
                 path: path.clone(),
                 label: label.clone(),
@@ -1911,7 +2497,7 @@ fn handle_font_reload(state: &mut State) -> Task<Message> {
     state.settings.status = Some(if count == 0 {
         "Font catalog refreshed (all font files in fonts/ are already loaded)".into()
     } else {
-        format!("Loading {count} font file(s)…")
+        format!("Loading {count} font file(s)...")
     });
     if count == 0 {
         Task::none()
@@ -2146,27 +2732,23 @@ fn pick_open() -> Task<Message> {
     )
 }
 
-fn pick_save_as() -> Task<Message> {
+fn pick_save_as(state: &State) -> Task<Message> {
+    let dir = state
+        .tux_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| state.paths.root().to_path_buf());
+    let file_name = format!("{}.tux", sanitize_name(&state.title));
     Task::perform(
-        async {
+        async move {
             rfd::FileDialog::new()
                 .add_filter("Tuxcriba manuscript", &["tux"])
-                .set_file_name("Untitled.tux")
+                .set_directory(dir)
+                .set_file_name(file_name)
                 .save_file()
         },
         Message::SaveAsPicked,
-    )
-}
-
-fn pick_new_path() -> Task<Message> {
-    Task::perform(
-        async {
-            rfd::FileDialog::new()
-                .add_filter("Tuxcriba manuscript", &["tux"])
-                .set_file_name("Untitled.tux")
-                .save_file()
-        },
-        Message::NewPicked,
     )
 }
 
@@ -2191,8 +2773,25 @@ pub(crate) fn key_binding(
             Some('f') if !press.modifiers.shift() => {
                 return Some(text_editor::Binding::Custom(Message::OpenSearch));
             }
+            // Handled once by global_key_event (also return None so text_editor
+            // never inserts '=' / '+' / '-' / '0' on Ctrl combos).
+            Some('h') if !press.modifiers.shift() => return None,
+            Some('=') | Some('+') => return None,
+            Some('-') | Some('0') if !press.modifiers.shift() => return None,
             _ => {}
         }
+    }
+
+    if !press.modifiers.command()
+        && !press.modifiers.alt()
+        && (press.key == Key::Named(key::Named::Tab)
+            || press.modified_key == Key::Named(key::Named::Tab))
+    {
+        return Some(text_editor::Binding::Custom(if press.modifiers.shift() {
+            Message::OutdentTab
+        } else {
+            Message::IndentTab
+        }));
     }
 
     let default = text_editor::Binding::<Message>::from_key_press(press.clone())?;
@@ -2227,11 +2826,14 @@ pub(crate) fn panel_key_binding(
     text_editor::Binding::from_key_press(press)
 }
 
-fn save_label(state: &SaveState) -> String {
+fn save_label(state: &SaveState, has_path: bool) -> String {
+    if !has_path {
+        return "Not saved yet".into();
+    }
     match state {
         SaveState::Clean => "Saved".into(),
         SaveState::Dirty => "Unsaved edits".into(),
-        SaveState::Saving => "Saving…".into(),
+        SaveState::Saving => "Saving...".into(),
         SaveState::Saved(id) => format!("Saved {}", &id[..id.len().min(19)]),
         SaveState::Error(error) => format!("Save error: {error}"),
     }
@@ -2260,8 +2862,8 @@ fn view(state: &State) -> Element<'_, Message> {
             ui_font,
             ui_size,
         ),
-        panels::toolbar_button("Open…", Some(Message::Open), theme, ui_font, ui_size),
-        panels::toolbar_button("Save As…", Some(Message::SaveAs), theme, ui_font, ui_size),
+        panels::toolbar_button("Open...", Some(Message::Open), theme, ui_font, ui_size),
+        panels::toolbar_button("Save As...", Some(Message::SaveAs), theme, ui_font, ui_size),
         panels::toolbar_button("Save", Some(Message::Save), theme, ui_font, ui_size),
         panels::toolbar_button(
             "Undo",
@@ -2310,6 +2912,14 @@ fn view(state: &State) -> Element<'_, Message> {
             ui_size,
         ),
         panels::styled_toolbar_button(
+            "Replace",
+            Some(Message::OpenReplace),
+            state.search_open && state.replace_open,
+            theme,
+            ui_font,
+            ui_size,
+        ),
+        panels::styled_toolbar_button(
             "Info",
             Some(Message::ToggleInspector),
             inspector_visible,
@@ -2347,7 +2957,7 @@ fn view(state: &State) -> Element<'_, Message> {
     let modal_open = state.settings.open || state.library.open;
     let prose_base = text_editor(state.editor.content())
         .id(PROSE_EDITOR_ID)
-        .placeholder("Begin writing…")
+        .placeholder("Begin writing...")
         .font(prose_font)
         .size(font_size)
         .line_height(LineHeight::Relative(theme.typography.line_height))
@@ -2439,7 +3049,7 @@ fn view(state: &State) -> Element<'_, Message> {
         for (fid, title) in folder_scopes {
             let short = if title.chars().count() > 18 {
                 let mut s: String = title.chars().take(17).collect();
-                s.push('…');
+                s.push_str("...");
                 s
             } else {
                 title
@@ -2524,10 +3134,10 @@ fn view(state: &State) -> Element<'_, Message> {
                 .into()
         } else {
             let left = format!(
-                "{} words  ·  {} chars  ·  {}",
+                "{} words  -  {} chars  -  {}",
                 state.words,
                 state.chars,
-                save_label(&state.save_state)
+                save_label(&state.save_state, state.tux_path.is_some())
             );
             let context = match state.mode {
                 EditorMode::Scene => {
@@ -2557,17 +3167,13 @@ fn view(state: &State) -> Element<'_, Message> {
                         .and_then(|id| project.document(id))
                         .map(|d| display_title(&d.title))
                         .unwrap_or_else(|| "Scene".to_string());
-                    format!("Scrivenings · {title}")
+                    format!("Scrivenings - {title}")
                 }
             };
             let right = format!(
-                "{context}   ·   Theme: {}{}",
+                "{context}   -   Theme: {}{}",
                 theme.name,
-                if state.focus_mode {
-                    "   ·   Focus"
-                } else {
-                    ""
-                }
+                if state.focus_mode { "   -   Focus" } else { "" }
             );
             row![
                 text(left)
@@ -2724,22 +3330,40 @@ mod tests {
     fn close_request_flushes_unsaved_edits_to_tux_and_txt() {
         let (root, paths) = test_workspace("close");
         let mut state = init_state(paths.clone(), None).unwrap();
+        assert!(state.autosave.is_none());
+        assert!(state.tux_path.is_none());
+
+        // Unsaved in-memory text prompts Save As on close; cancel keeps it open.
+        type_str(&mut state, "Unsaved close draft");
+        let win_id = iced::window::Id::unique();
+        let _ = update(&mut state, Message::CloseRequested(win_id));
+        assert!(state.pending_after_save.is_some());
+        assert_eq!(state.editor.text(), "Unsaved close draft");
+        let _ = update(&mut state, Message::SaveAsPicked(None));
+        assert!(state.pending_after_save.is_none());
+        assert_eq!(state.editor.text(), "Unsaved close draft");
+        assert!(state.tux_path.is_none());
+        assert!(!root.join("Untitled.tux").exists());
+
+        // Once saved (pathed), silent flush-on-close applies.
+        let tux = root.join("Untitled.tux");
+        let _ = update(&mut state, Message::SaveAsPicked(Some(tux.clone())));
         assert!(state.autosave.is_some());
-
-        type_str(&mut state, "Close flush --");
-        assert_eq!(state.editor.text(), "Close flush —");
-
-        let _ = update(
-            &mut state,
-            Message::CloseRequested(iced::window::Id::unique()),
+        type_str(&mut state, " Close flush --");
+        assert_eq!(
+            state.editor.text(),
+            "Unsaved close draft Close flush \u{2014}"
         );
+
+        let _ = update(&mut state, Message::CloseRequested(win_id));
         assert!(state.autosave.is_none());
 
         let txt = std::fs::read_to_string(root.join("Untitled.txt")).unwrap();
-        assert!(txt.contains("Close flush —"), "txt was: {txt:?}");
-        let (loaded, report) = tuxcriba_storage::load_project(&root.join("Untitled.tux")).unwrap();
+        assert!(txt.contains("Close flush \u{2014}"), "txt was: {txt:?}");
+        let (loaded, report) = tuxcriba_storage::load_project(&tux).unwrap();
         assert_eq!(loaded.documents().next().unwrap().body, state.editor.text());
         assert_eq!(report.twin_status, tuxcriba_storage::TwinStatus::Match);
+        shutdown(&mut state);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2748,6 +3372,8 @@ mod tests {
         let (root, paths) = test_workspace("reopen");
         let mut state = init_state(paths, None).unwrap();
         let tux_path = root.join("Untitled.tux");
+        let _ = update(&mut state, Message::SaveAsPicked(Some(tux_path.clone())));
+        assert!(state.tux_path.is_some() && state.autosave.is_some());
 
         type_str(&mut state, "Keep this paragraph");
         let _ = update(&mut state, Message::OpenPicked(Some(tux_path)));
@@ -2762,14 +3388,17 @@ mod tests {
     fn failed_open_keeps_autosave_running_for_current_file() {
         let (root, paths) = test_workspace("failed-open");
         let mut state = init_state(paths, None).unwrap();
+        let tux_path = root.join("Untitled.tux");
+        let _ = update(&mut state, Message::SaveAsPicked(Some(tux_path)));
         type_str(&mut state, "Still here");
 
         let missing = root.join("does-not-exist.tux");
-        let _ = update(&mut state, Message::OpenPicked(Some(missing)));
+        let _ = update(&mut state, Message::OpenPicked(Some(missing.clone())));
 
         assert_eq!(state.editor.text(), "Still here");
         assert!(state.autosave.is_some());
         assert!(state.notice.is_some());
+        assert!(!missing.exists());
         shutdown(&mut state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2876,6 +3505,95 @@ mod tests {
             ),
             Some(text_editor::Binding::Copy)
         );
+
+        // Tab / Shift+Tab map to indent / outdent custom messages.
+        assert_eq!(
+            key_binding(
+                press(
+                    Key::Named(key::Named::Tab),
+                    Key::Named(key::Named::Tab),
+                    None,
+                    none
+                ),
+                "\t",
+            ),
+            Some(text_editor::Binding::Custom(Message::IndentTab))
+        );
+        assert_eq!(
+            key_binding(
+                press(
+                    Key::Named(key::Named::Tab),
+                    Key::Named(key::Named::Tab),
+                    None,
+                    Modifiers::SHIFT
+                ),
+                "\t",
+            ),
+            Some(text_editor::Binding::Custom(Message::OutdentTab))
+        );
+
+        // Ctrl+H and zoom chords are handled once by global_key_event, so
+        // key_binding returns None (text_editor never inserts '=' or '-').
+        for (k, m) in [
+            (Key::Character("h".into()), command),
+            (Key::Character("=".into()), command),
+            (Key::Character("+".into()), command | Modifiers::SHIFT),
+            (Key::Character("-".into()), command),
+            (Key::Character("0".into()), command),
+        ] {
+            assert_eq!(
+                key_binding(press(k.clone(), k, None, m), "\t"),
+                None,
+                "key_binding must return None for zoom/replace chord"
+            );
+        }
+
+        let win = iced::window::Id::unique();
+        for status in [iced::event::Status::Ignored, iced::event::Status::Captured] {
+            assert_eq!(
+                global_key_event(global_key(Key::Character("h".into()), command), status, win,),
+                Some(Message::OpenReplace)
+            );
+            for (ch, code, mods, expected) in [
+                ("=", key::Code::Equal, command, Message::ZoomIn),
+                ("=", key::Code::NumpadAdd, command, Message::ZoomIn),
+                (
+                    "+",
+                    key::Code::Equal,
+                    command | Modifiers::SHIFT,
+                    Message::ZoomIn,
+                ),
+                ("-", key::Code::Minus, command, Message::ZoomOut),
+                ("0", key::Code::Digit0, command, Message::ZoomReset),
+                ("0", key::Code::Numpad0, command, Message::ZoomReset),
+            ] {
+                let ev = Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: Key::Character(ch.into()),
+                    modified_key: Key::Character(ch.into()),
+                    physical_key: key::Physical::Code(code),
+                    location: Location::Standard,
+                    modifiers: mods,
+                    text: None,
+                    repeat: false,
+                });
+                assert_eq!(
+                    global_key_event(ev, status, win),
+                    Some(expected),
+                    "zoom chord {ch} ({code:?}) status {status:?}"
+                );
+            }
+        }
+        // AltGr / Ctrl+Alt combos and unmodified keys never trigger zoom.
+        for mods in [command | Modifiers::ALT, Modifiers::empty()] {
+            assert_eq!(
+                global_key_event(
+                    global_key(Key::Character("=".into()), mods),
+                    iced::event::Status::Ignored,
+                    win,
+                ),
+                None
+            );
+        }
     }
 
     #[test]
@@ -2948,6 +3666,14 @@ mod tests {
         assert_eq!(state.editor.text(), "Prose stays untouched.");
 
         // No-op metadata edits must not dirty the project.
+        let _ = update(
+            &mut state,
+            Message::SaveAsPicked(Some(root.join("Untitled.tux"))),
+        );
+        assert_eq!(
+            state.tux_path.as_deref(),
+            Some(root.join("Untitled.tux").as_path())
+        );
         let _ = update(&mut state, Message::Save);
         assert!(matches!(state.save_state, SaveState::Saved(_)));
         let save_state_before = state.save_state.clone();
@@ -3108,7 +3834,10 @@ mod tests {
         let mut state = init_state(paths, None).unwrap();
         let sole_id = state.active_doc_id.clone();
         type_str(&mut state, "Only scene words");
-        let _ = update(&mut state, Message::Save);
+        let _ = update(
+            &mut state,
+            Message::SaveAsPicked(Some(root.join("Untitled.tux"))),
+        );
 
         let store = ProjectStore::new(
             root.join("Untitled.tux"),
@@ -3430,6 +4159,40 @@ mod tests {
             );
         }
 
+        // Toggling the Replace row swaps child 1 between Space and the Replace
+        // row while `bar` (child 0) and `results` (child 2) stay at fixed indices.
+        assert!(!state.replace_open);
+        for open in [true, false, true, false] {
+            if open {
+                let _ = update(&mut state, Message::OpenReplace);
+                assert!(state.replace_open && state.search_open);
+            } else {
+                let _ = update(&mut state, Message::CloseSearch);
+                assert!(!state.search_open && !state.replace_open);
+                let _ = update(&mut state, Message::OpenSearch);
+            }
+            diff_search_panel_tree(&mut tree, &state);
+            assert_eq!(
+                tree.children.len(),
+                3,
+                "search_panel root must stay 3 children"
+            );
+            let addrs = tree_state_addrs::<InputWidgetState>(&tree);
+            assert_eq!(addrs.len(), if open { 2 } else { 1 });
+            assert_eq!(
+                addrs[0], addrs0[0],
+                "search input widget state moved when toggling Replace row (open={open})"
+            );
+            assert!(focus_tree_state_addr::<InputWidgetState>(
+                &mut tree, addrs0[0]
+            ));
+            assert_eq!(
+                focused_tree_state_count::<InputWidgetState>(&tree),
+                1,
+                "search input lost focus across Replace toggle"
+            );
+        }
+
         shutdown(&mut state);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -3702,6 +4465,30 @@ mod tests {
             assert_prose_kept(&tree, label);
         }
 
+        // M7 simplified tabs: Fonts has only Name + filter inputs (2); General
+        // has only the Tab size input (1). Neither renders a footer row.
+        for (tab, expected_inputs, label) in [
+            (settings::SettingsTab::Fonts, 2, "fonts tab inputs"),
+            (settings::SettingsTab::General, 1, "general tab inputs"),
+        ] {
+            let _ = update(&mut state, Message::SettingsTabSelected(tab));
+            diff_view_tree(&mut tree, &state);
+            assert_prose_kept(&tree, label);
+            assert_eq!(
+                tree_state_addrs::<InputWidgetState>(&tree.children[1]).len(),
+                expected_inputs,
+                "unexpected text_input count ({label})"
+            );
+        }
+        let _ = update(
+            &mut state,
+            Message::SettingsTabSelected(settings::SettingsTab::Theme),
+        );
+        let _ = update(
+            &mut state,
+            Message::ThemeSubTabSelected(settings::ThemeSubTab::Colors),
+        );
+
         // Theme selection, sliders, indent presets and status bar toggle must not
         // disturb prose or background widget state either.
         for (label, msg) in [
@@ -3716,7 +4503,10 @@ mod tests {
                 "indent preset 2 spaces",
                 Message::FirstLineIndentPreset(settings::IndentPreset::TwoSpaces),
             ),
-            ("mode light", Message::ThemeModeSelected(ThemeMode::Light)),
+            (
+                "layout sub-tab again",
+                Message::ThemeSubTabSelected(settings::ThemeSubTab::Layout),
+            ),
         ] {
             let _ = update(&mut state, msg);
             diff_view_tree(&mut tree, &state);
@@ -3729,17 +4519,57 @@ mod tests {
             "Paper"
         );
 
-        // Save writes a user theme TOML (never touches bundled built-ins) and
-        // updates config.toml.
-        let _ = update(&mut state, Message::ThemeSave);
-        assert!(state.paths.themes_dir().join("Paper.toml").is_file());
+        // M7 Save: a theme without a backing file (`theme_file_path == None`,
+        // such as bundled "Paper") opens Save As and writes nothing until picked.
+        assert!(state.settings.theme_file_path.is_none());
+        let task = update(&mut state, Message::ThemeSave);
+        drop(task);
+        assert!(!state.paths.themes_dir().join("Paper.toml").exists());
+        assert!(state.settings.theme_file_path.is_none());
+
+        // Picking a Save As path writes that file and remembers its path.
+        let paper_user_path = state.paths.themes_dir().join("Paper.toml");
+        let _ = update(
+            &mut state,
+            Message::ThemeSavePicked(Some(paper_user_path.clone())),
+        );
+        assert!(paper_user_path.is_file());
+        assert_eq!(
+            state.settings.theme_file_path.as_deref(),
+            Some(paper_user_path.as_path())
+        );
         let reloaded_user = ThemeRegistry::with_user_dir(&state.paths.themes_dir()).unwrap();
         assert_eq!(
             reloaded_user.get("Paper").unwrap().typography.font_size,
             22.0
         );
         diff_view_tree(&mut tree, &state);
-        assert_prose_kept(&tree, "theme save");
+        assert_prose_kept(&tree, "theme save picked");
+
+        // Subsequent Save writes directly to the remembered path (no dialog).
+        let _ = update(
+            &mut state,
+            Message::ThemeSliderChanged(settings::ThemeSlider::FontSize, 21.0),
+        );
+        let _ = update(&mut state, Message::ThemeSave);
+        let from_disk =
+            Theme::from_toml(&std::fs::read_to_string(&paper_user_path).unwrap()).unwrap();
+        assert_eq!(from_disk.typography.font_size, 21.0);
+
+        // New creates a fresh draft with theme_file_path = None; Revert restores saved values.
+        let _ = update(&mut state, Message::ThemeNew);
+        assert!(state.settings.theme_file_path.is_none());
+        assert_ne!(state.settings.name_buffer, "Paper");
+        assert_ne!(state.theme.name, "Paper");
+        let _ = update(
+            &mut state,
+            Message::ThemeSliderChanged(settings::ThemeSlider::FontSize, 33.0),
+        );
+        let _ = update(&mut state, Message::ThemeRevert);
+        assert_eq!(state.theme.name, "Paper");
+        assert_eq!(state.theme.typography.font_size, 21.0);
+        diff_view_tree(&mut tree, &state);
+        assert_prose_kept(&tree, "theme new/revert");
 
         // Close settings -> overlay is a Space again with zero text_inputs.
         let _ = update(&mut state, Message::CloseSettings);
@@ -3850,12 +4680,35 @@ mod tests {
             Message::SearchNext,
             Message::SearchPrev,
             Message::SearchResultClicked(0),
+            Message::IndentTab,
+            Message::OutdentTab,
+            Message::ZoomIn,
+            Message::ZoomOut,
+            Message::ZoomReset,
+            Message::OpenReplace,
+            Message::ReplaceTextChanged("z".into()),
+            Message::ReplaceCurrent,
+            Message::ReplaceAll,
+            Message::New,
         ];
+        let font_size_before = state.theme.typography.font_size;
 
         for msg in blocked {
             let _ = update(&mut state, msg);
             assert!(state.settings.open, "settings closed unexpectedly");
             assert!(state.search_open, "search toggled while settings open");
+            assert!(
+                !state.replace_open,
+                "replace row opened while settings open"
+            );
+            assert_eq!(
+                state.theme.typography.font_size, font_size_before,
+                "zoom changed font size while settings open"
+            );
+            assert!(
+                state.tux_path.is_none(),
+                "project path changed while settings open"
+            );
             assert_eq!(state.editor.text(), text_before, "editor text changed");
             assert_eq!(all_bodies(&state), bodies_before, "project bodies changed");
             assert_eq!(state.active_doc_id, active_doc_before, "active doc changed");
@@ -3915,9 +4768,12 @@ mod tests {
             cfg.focus_mode_by_default = true; // must survive UI edits untouched
             cfg.save(&paths.config_file()).unwrap();
         }
-        let mut state = init_state(paths, None).unwrap();
-        assert!(state.autosave.is_some());
+        let mut state = init_state(paths.clone(), None).unwrap();
+        assert!(state.autosave.is_none());
+        assert!(state.tux_path.is_none());
         assert_eq!(state.config.autosave_seconds, 3600);
+        assert_eq!(state.config.tab_width, 4);
+        assert!(!state.config.tab_insert_spaces);
 
         let _ = update(&mut state, Message::OpenSettings);
         let _ = update(
@@ -3925,40 +4781,30 @@ mod tests {
             Message::SettingsTabSelected(settings::SettingsTab::General),
         );
 
-        // Invalid numeric inputs never touch AppConfig or disk.
-        for invalid in ["", "0", "abc", "-3", "99999"] {
-            let _ = update(&mut state, Message::AutosaveSecondsInput(invalid.into()));
-            assert_eq!(state.config.autosave_seconds, 3600);
-            assert_eq!(state.settings.autosave_buffer, invalid);
+        // Invalid tab sizes never touch AppConfig or disk.
+        for invalid in ["", "0", "17", "abc", "-3", "99999"] {
+            let _ = update(&mut state, Message::TabSizeInput(invalid.into()));
+            assert_eq!(state.config.tab_width, 4);
+            assert_eq!(state.settings.tab_width_buffer, invalid);
             assert!(state.settings.config_hint.is_some());
         }
         assert_eq!(
             AppConfig::load(&state.paths.config_file())
                 .unwrap()
-                .autosave_seconds,
-            3600
+                .tab_width,
+            4
         );
 
-        // Valid interval persists and restarts autosave cleanly.
-        let _ = update(&mut state, Message::AutosaveSecondsInput("2".into()));
-        assert_eq!(state.config.autosave_seconds, 2);
-        assert_eq!(
-            AppConfig::load(&state.paths.config_file())
-                .unwrap()
-                .autosave_seconds,
-            2
-        );
-        assert!(
-            state.autosave.is_some(),
-            "autosave handle must be running after interval change"
-        );
+        // Valid tab size and unit persist immediately to config.toml.
+        let _ = update(&mut state, Message::TabSizeInput("2".into()));
+        assert_eq!(state.config.tab_width, 2);
         assert!(state.settings.config_hint.is_none());
-
-        let _ = update(&mut state, Message::BackupRetentionInput("15".into()));
-        let _ = update(&mut state, Message::RecentFilesLimitInput("25".into()));
+        let _ = update(&mut state, Message::TabUnitSelected(true));
         let on_disk = AppConfig::load(&state.paths.config_file()).unwrap();
-        assert_eq!(on_disk.backup_retention, 15);
-        assert_eq!(on_disk.recent_files_limit, 25);
+        assert_eq!(on_disk.tab_width, 2);
+        assert!(on_disk.tab_insert_spaces);
+        assert_eq!(on_disk.autosave_seconds, 3600);
+        assert_eq!(on_disk.backup_retention, state.config.backup_retention);
 
         // Smart typography toggles apply immediately and persist.
         let _ = update(
@@ -3994,19 +4840,39 @@ mod tests {
             open_project_strip_before
         );
 
-        // Close settings and verify typing uses updated smart typography.
+        // Close settings and verify typing uses updated smart typography,
+        // and Tab now inserts 2 spaces.
         let _ = update(&mut state, Message::CloseSettings);
         assert!(!state.settings.open);
+        let _ = update(&mut state, Message::IndentTab);
+        assert_eq!(state.editor.text(), "  ");
         type_str(&mut state, "\"hola\" --");
-        assert_eq!(state.editor.text(), "«hola» --");
+        assert_eq!(state.editor.text(), "  \u{00ab}hola\u{00bb} --");
 
-        let _ = update(&mut state, Message::Save);
-        let (_project, report) = load_project(&state.tux_path.clone().unwrap()).unwrap();
+        // First Save goes through Save As and starts autosave + recent entry.
+        let saved_tux = root.join("saved-general.tux");
+        assert!(state.autosave.is_none());
+        let _ = update(&mut state, Message::SaveAsPicked(Some(saved_tux.clone())));
+        assert_eq!(state.tux_path.as_deref(), Some(saved_tux.as_path()));
+        assert!(state.autosave.is_some(), "autosave starts after first save");
+        let (loaded_project, report) = load_project(&saved_tux).unwrap();
         assert_eq!(report.twin_status, TwinStatus::Match);
+        assert_eq!(
+            loaded_project.documents().next().unwrap().body,
+            "  \u{00ab}hola\u{00bb} --"
+        );
+        let recent = RecentFiles::load(&paths.recent_file()).unwrap();
+        assert_eq!(recent.entries.len(), 1);
+        assert_eq!(
+            recent.entries[0].path.file_name().and_then(|s| s.to_str()),
+            Some("saved-general.tux")
+        );
 
-        // A newly created project picks up the strip-indent default.
-        let new_path = root.join("new-with-default.tux");
-        let _ = update(&mut state, Message::NewPicked(Some(new_path)));
+        // A newly created project is unsaved in memory and picks up strip-indent default.
+        let _ = update(&mut state, Message::New);
+        assert!(state.tux_path.is_none());
+        assert!(state.autosave.is_none());
+        assert!(state.editor.text().is_empty());
         assert!(
             lock_project(&state.project)
                 .settings
@@ -4014,6 +4880,8 @@ mod tests {
                 .strip_indent,
             "new project must inherit config strip_indent default"
         );
+        assert!(saved_tux.is_file(), "New never deletes the previous file");
+        assert!(!root.join("Untitled.tux").exists());
 
         shutdown(&mut state);
         let _ = std::fs::remove_dir_all(root);
@@ -4114,7 +4982,17 @@ mod tests {
             .any(|f| f == &samples[0].2));
 
         // Save on Theme tab stores the font family in the user theme TOML.
-        let _ = update(&mut state, Message::ThemeSave);
+        let theme_toml = paths
+            .themes_dir()
+            .join(format!("{}.toml", state.theme.name));
+        let _ = update(
+            &mut state,
+            Message::ThemeSavePicked(Some(theme_toml.clone())),
+        );
+        assert_eq!(
+            state.settings.theme_file_path.as_deref(),
+            Some(theme_toml.as_path())
+        );
         let user_reg = ThemeRegistry::with_user_dir(&paths.themes_dir()).unwrap();
         assert_eq!(
             user_reg
@@ -4143,14 +5021,18 @@ mod tests {
             .iter()
             .any(|f| f.eq_ignore_ascii_case(&samples[1].2)));
 
-        // UI font target and font family input apply without Save.
+        // Prose-only font family selection and input apply without Save.
+        let ui_family_before = state.theme.typography.ui_font_family.clone();
+        let _ = update(&mut state, Message::FontFamilyPicked("serif".into()));
+        assert_eq!(state.theme.typography.font_family, "serif");
+        assert_eq!(state.theme.typography.ui_font_family, ui_family_before);
+        assert_eq!(state.settings.prose_family_buffer, "serif");
         let _ = update(
             &mut state,
-            Message::FontTargetSelected(settings::FontTarget::Ui),
+            Message::FontFamilyInputChanged(samples[1].2.clone()),
         );
-        assert_eq!(state.settings.font_target, settings::FontTarget::Ui);
-        let _ = update(&mut state, Message::FontFamilyPicked("serif".into()));
-        assert_eq!(state.theme.typography.ui_font_family, "serif");
+        assert_eq!(state.theme.typography.font_family, samples[1].2);
+        assert_eq!(state.theme.typography.ui_font_family, ui_family_before);
 
         shutdown(&mut state);
         let _ = std::fs::remove_dir_all(root);
@@ -4466,17 +5348,20 @@ mod tests {
     fn library_modal_navigation_open_flush_missing_and_remove_safety() {
         let (root, paths) = test_workspace("library-modal");
         let mut state = init_state(paths.clone(), None).unwrap();
-        let alpha_tux = root.join("Untitled.tux");
-        assert!(alpha_tux.is_file());
+        let alpha_tux = root.join("Alpha.tux");
+        assert!(!alpha_tux.exists());
         type_str(&mut state, "alpha body");
-        let _ = update(&mut state, Message::Save);
+        let _ = update(&mut state, Message::SaveAsPicked(Some(alpha_tux.clone())));
+        assert_eq!(state.tux_path.as_deref(), Some(alpha_tux.as_path()));
+        assert!(alpha_tux.is_file() && state.autosave.is_some());
 
-        // Create a second project file on disk and switch to it.
+        // Create a second project file on disk and switch to it via New + Save As.
         let beta_tux = root.join("Beta.tux");
-        let _ = update(&mut state, Message::NewPicked(Some(beta_tux.clone())));
-        assert_eq!(state.tux_path.as_deref(), Some(beta_tux.as_path()));
+        let _ = update(&mut state, Message::New);
+        assert!(state.tux_path.is_none() && state.autosave.is_none());
         type_str(&mut state, "beta initial");
-        let _ = update(&mut state, Message::Save);
+        let _ = update(&mut state, Message::SaveAsPicked(Some(beta_tux.clone())));
+        assert_eq!(state.tux_path.as_deref(), Some(beta_tux.as_path()));
 
         // Seed a missing-file entry in recent.json.
         let ghost_tux = root.join("ghost.tux");
@@ -4578,7 +5463,7 @@ mod tests {
             Message::Undo,
             Message::Save,
             Message::OpenPicked(Some(alpha_tux.clone())),
-            Message::NewPicked(Some(root.join("blocked-new.tux"))),
+            Message::New,
             Message::ToggleFocusMode,
             Message::OpenSearch,
             Message::ToggleBinder,
@@ -4589,6 +5474,7 @@ mod tests {
         assert_eq!(state.focus_mode, focus_before);
         assert!(!state.search_open);
         assert!(!root.join("blocked-new.tux").exists());
+        assert_eq!(state.tux_path.as_deref(), Some(beta_tux.as_path()));
         assert!(!ghost_tux.exists());
 
         // Enter on selected entry opens it. Select Alpha and press Enter.
@@ -4696,6 +5582,627 @@ mod tests {
         assert!(twin_text.contains(marker));
         assert!(alpha_tux.exists() && beta_tux.exists());
 
+        shutdown(&mut state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn startup_unsaved_first_save_and_recent_reopen() {
+        let (root, paths) = test_workspace("startup-unsaved");
+        let mut state = init_state(paths.clone(), None).unwrap();
+        assert!(state.tux_path.is_none());
+        assert!(state.autosave.is_none());
+        assert_eq!(state.save_state, SaveState::Clean);
+        assert!(state.editor.text().is_empty());
+        assert_eq!(
+            save_label(&state.save_state, state.tux_path.is_some()),
+            "Not saved yet"
+        );
+        assert!(!paths.recent_file().exists());
+        assert!(!root.join("Untitled.tux").exists());
+        assert!(!root.join("Untitled.txt").exists());
+
+        // Typing in the unsaved manuscript never writes .tux/.txt or recent.json.
+        type_str(&mut state, "First words");
+        assert_eq!(active_body(&state), "First words");
+        assert_eq!(save_label(&state.save_state, false), "Not saved yet");
+        assert!(!paths.recent_file().exists());
+        assert!(!root.join("Untitled.tux").exists());
+        assert!(!root.join("Untitled.txt").exists());
+
+        // Ctrl+S opens Save As; cancelling leaves everything unsaved and intact.
+        let task = update(&mut state, Message::Save);
+        drop(task);
+        assert!(state.tux_path.is_none() && state.autosave.is_none());
+        let _ = update(&mut state, Message::SaveAsPicked(None));
+        assert_eq!(state.editor.text(), "First words");
+        assert!(!paths.recent_file().exists());
+
+        // Confirming Save As writes .tux + .txt, starts autosave and records recent.
+        let first_tux = root.join("First.tux");
+        let _ = update(&mut state, Message::SaveAsPicked(Some(first_tux.clone())));
+        assert_eq!(state.tux_path.as_deref(), Some(first_tux.as_path()));
+        assert!(state.autosave.is_some());
+        assert!(first_tux.is_file());
+        assert!(tuxcriba_storage::twin_path_for(&first_tux).is_file());
+        assert!(paths.recent_file().is_file());
+        shutdown(&mut state);
+        drop(state);
+
+        // Restart with no explicit file reopens first non-missing recent entry.
+        {
+            let mut recent = RecentFiles::load(&paths.recent_file()).unwrap();
+            recent
+                .record(&Project::new("Ghost"), &root.join("missing-ghost.tux"), 10)
+                .unwrap();
+            recent.save(&paths.recent_file()).unwrap();
+        }
+        let mut reopened = init_state(paths.clone(), None).unwrap();
+        assert_eq!(
+            reopened.tux_path.as_deref().and_then(|p| p.file_name()),
+            Some(first_tux.file_name().unwrap())
+        );
+        assert_eq!(reopened.editor.text(), "First words");
+        assert!(reopened.autosave.is_some());
+        shutdown(&mut reopened);
+        drop(reopened);
+
+        // Explicit CLI initial_file wins over recent entries.
+        let explicit_tux = root.join("Explicit.tux");
+        let mut explicit_proj = Project::new("Explicit");
+        if let Some(BinderNode::Document(doc)) = explicit_proj.binder.first_mut() {
+            doc.body = "explicit body".to_string();
+        }
+        let seed_cfg = AppConfig {
+            autosave_seconds: 3600,
+            ..AppConfig::default()
+        };
+        ProjectStore::new(&explicit_tux, paths.clone(), seed_cfg)
+            .save(&explicit_proj, "seed")
+            .unwrap();
+        let mut explicit_state = init_state(paths.clone(), Some(explicit_tux.clone())).unwrap();
+        assert_eq!(
+            explicit_state.tux_path.as_deref(),
+            Some(explicit_tux.as_path())
+        );
+        assert_eq!(explicit_state.editor.text(), "explicit body");
+        shutdown(&mut explicit_state);
+        drop(explicit_state);
+
+        // Recent containing ONLY a missing file falls back to fresh unsaved project.
+        let (root2, paths2) = test_workspace("startup-only-ghost");
+        {
+            let mut recent = RecentFiles::default();
+            recent
+                .record(&Project::new("Ghost"), &root2.join("gone.tux"), 10)
+                .unwrap();
+            recent.save(&paths2.recent_file()).unwrap();
+        }
+        let ghost_state = init_state(paths2.clone(), None).unwrap();
+        assert!(ghost_state.tux_path.is_none() && ghost_state.autosave.is_none());
+        assert!(!root2.join("Untitled.tux").exists());
+        assert!(!root2.join("gone.tux").exists());
+        drop(ghost_state);
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
+    }
+
+    #[test]
+    fn unsaved_protection_cancel_confirm_new_open_close_library() {
+        let (root, paths) = test_workspace("unsaved-guard");
+        let mut state = init_state(paths.clone(), None).unwrap();
+        type_str(&mut state, "precious draft");
+
+        // Cancel keeps current text/project for New, OpenPicked and CloseRequested.
+        let target_tux = root.join("Target.tux");
+        let mut target_proj = Project::new("Target");
+        if let Some(BinderNode::Document(doc)) = target_proj.binder.first_mut() {
+            doc.body = "target body".to_string();
+        }
+        let seed_cfg = AppConfig {
+            autosave_seconds: 3600,
+            ..AppConfig::default()
+        };
+        ProjectStore::new(&target_tux, paths.clone(), seed_cfg.clone())
+            .save(&target_proj, "seed")
+            .unwrap();
+
+        let win = iced::window::Id::unique();
+        for msg in [
+            Message::New,
+            Message::OpenPicked(Some(target_tux.clone())),
+            Message::CloseRequested(win),
+        ] {
+            let _ = update(&mut state, msg);
+            assert!(
+                state.pending_after_save.is_some(),
+                "expected Save As prompt"
+            );
+            assert_eq!(state.editor.text(), "precious draft");
+            assert!(state.tux_path.is_none());
+            let _ = update(&mut state, Message::SaveAsPicked(None));
+            assert!(state.pending_after_save.is_none());
+            assert_eq!(state.editor.text(), "precious draft");
+            assert!(state.tux_path.is_none());
+        }
+        assert!(!root.join("Untitled.tux").exists());
+
+        // Confirm Save As then New: old draft saved to picked path, editor reset unsaved.
+        let _ = update(&mut state, Message::New);
+        assert!(state.pending_after_save.is_some());
+        let rescued = root.join("Rescued.tux");
+        let _ = update(&mut state, Message::SaveAsPicked(Some(rescued.clone())));
+        assert!(state.pending_after_save.is_none());
+        assert!(state.tux_path.is_none() && state.autosave.is_none());
+        assert!(state.editor.text().is_empty());
+        let (saved_old, report) = load_project(&rescued).unwrap();
+        assert_eq!(saved_old.documents().next().unwrap().body, "precious draft");
+        assert_eq!(report.twin_status, TwinStatus::Match);
+
+        // Confirm Save As then Open: draft saved to rescue path, target opened.
+        type_str(&mut state, "unsaved before open");
+        let _ = update(&mut state, Message::OpenPicked(Some(target_tux.clone())));
+        assert!(state.pending_after_save.is_some());
+        assert_eq!(state.tux_path, None);
+        assert_eq!(state.editor.text(), "unsaved before open");
+        let before_open_rescue = root.join("BeforeOpen.tux");
+        let _ = update(
+            &mut state,
+            Message::SaveAsPicked(Some(before_open_rescue.clone())),
+        );
+        assert_eq!(state.tux_path.as_deref(), Some(target_tux.as_path()));
+        assert_eq!(state.editor.text(), "target body");
+        assert!(state.autosave.is_some());
+        let (rescued_proj, _) = load_project(&before_open_rescue).unwrap();
+        assert_eq!(
+            rescued_proj.documents().next().unwrap().body,
+            "unsaved before open"
+        );
+        shutdown(&mut state);
+
+        // Library open on an unsaved dirty manuscript prompts and keeps library open.
+        let _ = update(&mut state, Message::New);
+        type_str(&mut state, "lib draft");
+        let _ = update(&mut state, Message::OpenLibrary);
+        assert!(state.library.open);
+        // Ensure target is in library entries and find its visible index.
+        {
+            let mut recent = RecentFiles::load(&paths.recent_file()).unwrap();
+            recent.record(&target_proj, &target_tux, 50).unwrap();
+            recent.save(&paths.recent_file()).unwrap();
+        }
+        let _ = update(&mut state, Message::CloseLibrary);
+        let _ = update(&mut state, Message::OpenLibrary);
+        let target_idx = state
+            .library
+            .entries
+            .iter()
+            .position(|e| e.path.file_name() == target_tux.file_name())
+            .expect("target in library entries");
+
+        let _ = update(&mut state, Message::LibraryOpenIndex(target_idx));
+        assert!(state.pending_after_save.is_some());
+        assert!(
+            state.library.open,
+            "library stays open during Save As prompt"
+        );
+        // Cancel via SaveAsPicked(None) must not be swallowed by modal guard.
+        let _ = update(&mut state, Message::SaveAsPicked(None));
+        assert!(state.pending_after_save.is_none());
+        assert!(state.library.open);
+        assert_eq!(state.editor.text(), "lib draft");
+        assert!(state.tux_path.is_none());
+
+        // Confirm via SaveAsPicked(Some) saves draft and then opens library entry.
+        let _ = update(&mut state, Message::LibraryOpenIndex(target_idx));
+        assert!(state.pending_after_save.is_some());
+        let lib_rescue = root.join("LibRescue.tux");
+        let _ = update(&mut state, Message::SaveAsPicked(Some(lib_rescue.clone())));
+        assert!(state.pending_after_save.is_none());
+        assert!(!state.library.open, "library closes after entry opened");
+        assert_eq!(state.tux_path.as_deref(), Some(target_tux.as_path()));
+        assert_eq!(state.editor.text(), "target body");
+        let (lib_saved, _) = load_project(&lib_rescue).unwrap();
+        assert_eq!(lib_saved.documents().next().unwrap().body, "lib draft");
+
+        // Untouched fresh unsaved project needs no prompt for New or Close.
+        let _ = update(&mut state, Message::New);
+        assert!(state.tux_path.is_none() && state.editor.text().is_empty());
+        let _ = update(&mut state, Message::New);
+        assert!(
+            state.pending_after_save.is_none(),
+            "untouched empty project skips prompt"
+        );
+        assert!(state.editor.text().is_empty());
+
+        // Delete on an unsaved project stays in memory and writes no files.
+        type_str(&mut state, "only unsaved scene");
+        let sole_id = state.active_doc_id.clone();
+        let _ = update(&mut state, Message::SelectNode(sole_id.clone()));
+        let _ = update(&mut state, Message::RequestDeleteNode);
+        let _ = update(&mut state, Message::ConfirmDeleteNode);
+        assert_eq!(state.tux_path, None);
+        assert!(state.editor.text().is_empty());
+        assert!(lock_project(&state.project).document(&sole_id).is_none());
+        assert!(lock_project(&state.project).documents().count() >= 1);
+        assert!(!root.join("Untitled.tux").exists());
+        assert!(!root.join("Untitled.txt").exists());
+
+        shutdown(&mut state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replace_current_and_all_undoable_scoped_and_separator_safe() {
+        let (root, paths) = test_workspace("replace");
+        let mut state = init_state(paths.clone(), None).unwrap();
+        let a_id = state.active_doc_id.clone();
+        type_str(&mut state, "cat dog cat CAT");
+
+        let _ = update(&mut state, Message::NewScene);
+        let b_id = state.active_doc_id.clone();
+        type_str(&mut state, "cat and bird");
+
+        let _ = update(&mut state, Message::NewScene);
+        type_str(&mut state, "bird");
+
+        // Ctrl+H / toolbar OpenReplace opens search + replace row.
+        assert_eq!(
+            global_key_event(
+                global_key(Key::Character("h".into()), Modifiers::COMMAND),
+                iced::event::Status::Captured,
+                iced::window::Id::unique(),
+            ),
+            Some(Message::OpenReplace)
+        );
+        let _ = update(&mut state, Message::OpenReplace);
+        assert!(state.search_open && state.replace_open);
+
+        // Empty query and identical replacement are guarded without edits.
+        let _ = update(&mut state, Message::ReplaceAll);
+        assert_eq!(state.editor.text(), "bird");
+        let _ = update(&mut state, Message::SearchQueryChanged("cat".into()));
+        let _ = update(&mut state, Message::ReplaceTextChanged("cat".into()));
+        let _ = update(&mut state, Message::ReplaceCurrent);
+        assert_eq!(doc_body(&state, &a_id), "cat dog cat CAT");
+        assert!(state.notice.as_deref().unwrap_or("").contains("identical"));
+
+        // Scene mode Replace All touches ONLY the active scene's view.
+        let _ = update(&mut state, Message::SelectNode(a_id.clone()));
+        let _ = update(&mut state, Message::ReplaceTextChanged("feline".into()));
+        let _ = update(&mut state, Message::SearchQueryChanged("cat".into()));
+        let _ = update(&mut state, Message::ReplaceAll);
+        assert_eq!(state.editor.text(), "feline dog feline feline");
+        assert_eq!(doc_body(&state, &a_id), "feline dog feline feline");
+        assert_eq!(doc_body(&state, &b_id), "cat and bird");
+        assert_eq!(state.notice.as_deref(), Some("Replaced 3 occurrence(s)"));
+
+        // One Ctrl+Z / Undo reverts the entire Replace All; one Redo restores it.
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(state.editor.text(), "cat dog cat CAT");
+        assert_eq!(doc_body(&state, &a_id), "cat dog cat CAT");
+        let _ = update(&mut state, Message::Redo);
+        assert_eq!(state.editor.text(), "feline dog feline feline");
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(state.editor.text(), "cat dog cat CAT");
+
+        // ReplaceCurrent replaces one match (case-sensitive), selects next, one undo.
+        if !state.case_sensitive {
+            let _ = update(&mut state, Message::SearchCaseToggled);
+        }
+        assert!(state.case_sensitive);
+        state
+            .editor
+            .move_caret(text_editor::Position { line: 0, column: 0 });
+        let _ = update(&mut state, Message::ReplaceTextChanged("kitten".into()));
+        let _ = update(&mut state, Message::ReplaceCurrent);
+        assert_eq!(state.editor.text(), "kitten dog cat CAT");
+        assert_eq!(state.notice.as_deref(), Some("Replaced 1 occurrence"));
+        assert_eq!(
+            selected_bytes(&state).map(|(_, _, s)| s),
+            Some("cat".to_string())
+        );
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(state.editor.text(), "cat dog cat CAT");
+
+        // Scrivenings scope: separators never match or change; multi-scene
+        // Replace All undoes and redoes in exactly one step per scene body set.
+        if state.case_sensitive {
+            let _ = update(&mut state, Message::SearchCaseToggled);
+        }
+        assert!(!state.case_sensitive);
+        let _ = update(&mut state, Message::SetEditorMode(EditorMode::Scrivenings));
+        let sep = tuxcriba_core::SCRIVENING_SEPARATOR;
+
+        let text_before_stars = state.editor.text();
+        let _ = update(&mut state, Message::SearchQueryChanged("***".into()));
+        let _ = update(&mut state, Message::ReplaceTextChanged("XXX".into()));
+        let _ = update(&mut state, Message::ReplaceAll);
+        assert_eq!(state.editor.text(), text_before_stars);
+        assert!(state.editor.text().contains(sep));
+
+        let before_bodies = all_bodies(&state);
+        let before_text = state.editor.text();
+        let _ = update(&mut state, Message::SearchQueryChanged("cat".into()));
+        let _ = update(&mut state, Message::ReplaceTextChanged("owl".into()));
+        let _ = update(&mut state, Message::ReplaceAll);
+        assert_eq!(state.notice.as_deref(), Some("Replaced 4 occurrence(s)"));
+        assert_eq!(state.mode, EditorMode::Scrivenings);
+        assert_eq!(state.scrivening.text, state.editor.text());
+        assert_eq!(doc_body(&state, &a_id), "owl dog owl owl");
+        assert_eq!(doc_body(&state, &b_id), "owl and bird");
+        assert!(state.editor.text().contains(sep));
+
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(all_bodies(&state), before_bodies);
+        assert_eq!(state.editor.text(), before_text);
+        assert_eq!(state.scrivening.text, state.editor.text());
+
+        let _ = update(&mut state, Message::Redo);
+        assert_eq!(doc_body(&state, &a_id), "owl dog owl owl");
+        assert_eq!(doc_body(&state, &b_id), "owl and bird");
+        assert!(state.editor.text().contains(sep));
+
+        // Normal typing followed by Replace All still undoes cleanly in 2 steps.
+        state
+            .editor
+            .move_caret(text_editor::Position { line: 0, column: 2 });
+        let _ = update(
+            &mut state,
+            Message::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('!'))),
+        );
+        let after_bang = all_bodies(&state);
+        let _ = update(&mut state, Message::SearchQueryChanged("bird".into()));
+        let _ = update(&mut state, Message::ReplaceTextChanged("finch".into()));
+        let _ = update(&mut state, Message::ReplaceAll);
+        assert_eq!(doc_body(&state, &b_id), "owl and finch");
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(all_bodies(&state), after_bang);
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(doc_body(&state, &a_id), "owl dog owl owl");
+
+        shutdown(&mut state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tab_and_shift_tab_indent_outdent_via_update() {
+        let (root, paths) = test_workspace("tab-indent");
+        let mut state = init_state(paths, None).unwrap();
+
+        // Default tab unit is a literal tab character.
+        let _ = update(&mut state, Message::IndentTab);
+        assert_eq!(state.editor.text(), "\t");
+        assert_eq!(active_body(&state), "\t");
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(state.editor.text(), "");
+        let _ = update(&mut state, Message::Redo);
+        assert_eq!(state.editor.text(), "\t");
+        type_str(&mut state, "abc");
+        let _ = update(&mut state, Message::OutdentTab);
+        assert_eq!(state.editor.text(), "abc");
+
+        // Spaces unit with custom width via General settings.
+        let _ = update(&mut state, Message::OpenSettings);
+        let _ = update(
+            &mut state,
+            Message::SettingsTabSelected(settings::SettingsTab::General),
+        );
+        let _ = update(&mut state, Message::TabUnitSelected(true));
+        let _ = update(&mut state, Message::TabSizeInput("3".into()));
+        let _ = update(&mut state, Message::CloseSettings);
+
+        // Multi-line selection indents all selected lines in ONE undo step.
+        state.editor = EditorState::from_text("one\ntwo\nthree");
+        state.editor.select_range(
+            text_editor::Position { line: 0, column: 0 },
+            text_editor::Position { line: 1, column: 3 },
+        );
+        let _ = update(&mut state, Message::IndentTab);
+        assert_eq!(state.editor.text(), "   one\n   two\nthree");
+        assert_eq!(active_body(&state), "   one\n   two\nthree");
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(state.editor.text(), "one\ntwo\nthree");
+        let _ = update(&mut state, Message::Redo);
+        assert_eq!(state.editor.text(), "   one\n   two\nthree");
+
+        // Outdent removes up to tab_width leading spaces on selected lines.
+        state.editor.select_range(
+            text_editor::Position { line: 0, column: 0 },
+            text_editor::Position { line: 2, column: 5 },
+        );
+        let _ = update(&mut state, Message::OutdentTab);
+        assert_eq!(state.editor.text(), "one\ntwo\nthree");
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(state.editor.text(), "   one\n   two\nthree");
+
+        // Scrivenings: indentation never touches separator lines and undo is one step.
+        reset_to_unsaved_project(&mut state);
+        type_str(&mut state, "alpha\nbeta");
+        let _ = update(&mut state, Message::NewScene);
+        type_str(&mut state, "gamma");
+        let _ = update(&mut state, Message::SetEditorMode(EditorMode::Scrivenings));
+        let before_scriv = state.editor.text();
+        let bodies_before = all_bodies(&state);
+        state.editor.select_range(
+            text_editor::Position { line: 0, column: 0 },
+            text_editor::Position { line: 5, column: 5 },
+        );
+        let _ = update(&mut state, Message::IndentTab);
+        let after_text = state.editor.text();
+        assert_eq!(
+            doc_body(&state, &state.scrivening.spans[0].doc_id),
+            "   alpha\n   beta"
+        );
+        let bodies_after = all_bodies(&state);
+        assert_eq!(bodies_after[1].1, "   gamma");
+        assert!(after_text.contains(tuxcriba_core::SCRIVENING_SEPARATOR));
+        assert_eq!(
+            state.scrivening.spans.len(),
+            2,
+            "span count unchanged by indentation"
+        );
+        let _ = update(&mut state, Message::Undo);
+        assert_eq!(all_bodies(&state), bodies_before);
+        assert_eq!(state.editor.text(), before_scriv);
+
+        shutdown(&mut state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn zoom_shortcuts_clamp_persist_and_reset() {
+        let (root, paths) = test_workspace("zoom");
+        let mut state = init_state(paths.clone(), None).unwrap();
+        let start_size = state.theme.typography.font_size;
+
+        let _ = update(&mut state, Message::ZoomIn);
+        assert_eq!(state.theme.typography.font_size, start_size + 1.0);
+        assert_eq!(state.config.editor_font_size, Some(start_size + 1.0));
+        assert_eq!(
+            AppConfig::load(&paths.config_file())
+                .unwrap()
+                .editor_font_size,
+            Some(start_size + 1.0)
+        );
+
+        let _ = update(&mut state, Message::ZoomOut);
+        let _ = update(&mut state, Message::ZoomOut);
+        assert_eq!(state.theme.typography.font_size, start_size - 1.0);
+
+        // Clamp upper (48) and lower (8) bounds.
+        for _ in 0..80 {
+            let _ = update(&mut state, Message::ZoomIn);
+        }
+        assert_eq!(state.theme.typography.font_size, 48.0);
+        assert_eq!(state.config.editor_font_size, Some(48.0));
+        for _ in 0..80 {
+            let _ = update(&mut state, Message::ZoomOut);
+        }
+        assert_eq!(state.theme.typography.font_size, 8.0);
+        assert_eq!(state.config.editor_font_size, Some(8.0));
+
+        // Reset restores default theme typography font size.
+        let default_size = Theme::default().typography.font_size.clamp(8.0, 48.0);
+        let _ = update(&mut state, Message::ZoomReset);
+        assert_eq!(state.theme.typography.font_size, default_size);
+        assert_eq!(state.config.editor_font_size, Some(default_size));
+
+        // Persists across restart via init_state.
+        for _ in 0..5 {
+            let _ = update(&mut state, Message::ZoomIn);
+        }
+        let expected_restart = state.theme.typography.font_size;
+        shutdown(&mut state);
+        drop(state);
+        let mut state = init_state(paths.clone(), None).unwrap();
+        assert_eq!(state.theme.typography.font_size, expected_restart);
+        assert_eq!(state.config.editor_font_size, Some(expected_restart));
+
+        // Settings font size input / slider also sync persisted zoom size.
+        let _ = update(&mut state, Message::OpenSettings);
+        let _ = update(&mut state, Message::FontSizeInputChanged("27".into()));
+        assert_eq!(state.theme.typography.font_size, 27.0);
+        assert_eq!(state.config.editor_font_size, Some(27.0));
+        let _ = update(&mut state, Message::FontSizeInputChanged("abc".into()));
+        assert_eq!(state.config.editor_font_size, Some(27.0));
+        let _ = update(
+            &mut state,
+            Message::ThemeSliderChanged(settings::ThemeSlider::FontSize, 30.0),
+        );
+        assert_eq!(state.theme.typography.font_size, 30.0);
+        assert_eq!(state.config.editor_font_size, Some(30.0));
+        let _ = update(&mut state, Message::CloseSettings);
+
+        // Switching theme clears override so theme's own font size governs.
+        let paper_size = ThemeRegistry::builtin()
+            .get("Paper")
+            .map(|t| t.typography.font_size)
+            .unwrap_or(18.0);
+        let _ = update(&mut state, Message::ThemeSelected("Paper".into()));
+        assert_eq!(state.theme.typography.font_size, paper_size);
+        assert_eq!(state.config.editor_font_size, None);
+        assert_eq!(
+            AppConfig::load(&paths.config_file())
+                .unwrap()
+                .editor_font_size,
+            None
+        );
+
+        shutdown(&mut state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn theme_save_as_external_path_and_revert_and_extension() {
+        let (root, paths) = test_workspace("theme-ext-save");
+        let mut state = init_state(paths.clone(), None).unwrap();
+        let _ = update(&mut state, Message::OpenSettings);
+        let _ = update(
+            &mut state,
+            Message::SettingsTabSelected(settings::SettingsTab::Theme),
+        );
+
+        // Invalid theme names never open Save As or write files.
+        let _ = update(&mut state, Message::ThemeNameInput("   ".into()));
+        let _ = update(&mut state, Message::ThemeSave);
+        assert!(state
+            .settings
+            .status
+            .as_deref()
+            .unwrap_or("")
+            .contains("1-64"));
+
+        // Never-pathed draft saves via ThemeSavePicked to a custom external folder;
+        // extension is forced to .toml when missing.
+        let _ = update(&mut state, Message::ThemeNameInput("External Ink".into()));
+        let ext_dir = root.join("my-themes");
+        let picked_without_ext = ext_dir.join("my-theme");
+        let _ = update(
+            &mut state,
+            Message::ThemeSavePicked(Some(picked_without_ext)),
+        );
+        let expected_toml = ext_dir.join("my-theme.toml");
+        assert!(expected_toml.is_file());
+        assert_eq!(
+            state.settings.theme_file_path.as_deref(),
+            Some(expected_toml.as_path())
+        );
+        assert_eq!(state.theme.name, "External Ink");
+
+        // Save to already-pathed external theme writes directly there (not themes/).
+        let _ = update(
+            &mut state,
+            Message::ThemeSliderChanged(settings::ThemeSlider::FontSize, 26.0),
+        );
+        let _ = update(&mut state, Message::ThemeSave);
+        let saved_external =
+            Theme::from_toml(&std::fs::read_to_string(&expected_toml).unwrap()).unwrap();
+        assert_eq!(saved_external.typography.font_size, 26.0);
+        assert!(!paths.themes_dir().join("External Ink.toml").exists());
+
+        // Unsaved edits revert from the backing external file on Revert.
+        let _ = update(
+            &mut state,
+            Message::ThemeSliderChanged(settings::ThemeSlider::FontSize, 41.0),
+        );
+        assert_eq!(state.theme.typography.font_size, 41.0);
+        let _ = update(&mut state, Message::ThemeRevert);
+        assert_eq!(state.theme.typography.font_size, 26.0);
+        assert_eq!(
+            state.settings.theme_file_path.as_deref(),
+            Some(expected_toml.as_path())
+        );
+
+        // Cancelled Save As on a new draft writes nothing and keeps draft.
+        let _ = update(&mut state, Message::ThemeNew);
+        assert!(state.settings.theme_file_path.is_none());
+        let draft_name = state.theme.name.clone();
+        let _ = update(&mut state, Message::ThemeSavePicked(None));
+        assert!(!ext_dir.join(format!("{draft_name}.toml")).exists());
+        assert_eq!(state.theme.name, draft_name);
+
+        let _ = update(&mut state, Message::CloseSettings);
         shutdown(&mut state);
         let _ = std::fs::remove_dir_all(root);
     }

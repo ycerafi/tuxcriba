@@ -48,7 +48,7 @@ pub(crate) fn library_overlay(state: &State) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Center);
 
-    let filter_row = row![text_input("Filter by title or path\u{2026}", &l.filter)
+    let filter_row = row![text_input("Filter by title or path...", &l.filter)
         .id(LIBRARY_FILTER_INPUT_ID)
         .on_input(Message::LibraryFilterChanged)
         .on_submit(Message::LibraryOpenSelected)
@@ -63,7 +63,7 @@ pub(crate) fn library_overlay(state: &State) -> Element<'_, Message> {
     let mut list = column![].spacing(4).width(Fill);
     if visible.is_empty() {
         let empty_msg = if l.entries.is_empty() {
-            "No recent manuscripts yet. Open or create a .tux file and it will appear here."
+            "No recent manuscripts yet. Save a manuscript with Ctrl+S or Save and it will appear here."
         } else {
             "No entries match the current filter."
         };
@@ -126,7 +126,7 @@ pub(crate) fn library_overlay(state: &State) -> Element<'_, Message> {
             }
 
             let meta = format!(
-                "{} words  \u{00b7}  opened {} (UTC)",
+                "{} words  -  opened {} (UTC)",
                 entry.word_count,
                 format_stamp(&entry.opened)
             );
@@ -169,7 +169,7 @@ pub(crate) fn library_overlay(state: &State) -> Element<'_, Message> {
         .height(Fill);
 
     let default_hint = format!(
-        "{} of {} shown \u{00b7} Enter opens selected \u{00b7} Remove never deletes files",
+        "{} of {} shown - Enter opens selected - Remove never deletes files",
         visible.len(),
         l.entries.len()
     );
@@ -183,14 +183,14 @@ pub(crate) fn library_overlay(state: &State) -> Element<'_, Message> {
     let footer_buttons = row![
         Space::new().width(Fill),
         toolbar_button(
-            "Open .tux\u{2026}",
+            "Open .tux...",
             Some(Message::LibraryOpenDialog),
             theme,
             ui_font,
             ui_size,
         ),
         toolbar_button(
-            "New\u{2026}",
+            "New",
             Some(Message::LibraryNewDialog),
             theme,
             ui_font,

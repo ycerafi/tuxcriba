@@ -2,17 +2,17 @@
 //!
 //! `SettingsUiState` owns the editable draft buffers so every control is
 //! unit-testable without running an `iced` event loop. Edits mutate `draft`
-//! and immediately mirror it onto `State::theme` for live preview; explicit
-//! Save / Save a copy / Revert / Delete actions persist or reload TOML files in
-//! the per-user `themes/` directory. Bundled built-in TOML files are never
-//! written; saving a built-in's name writes a user override in `themes/`.
+//! and immediately mirror it onto `State::theme` for live preview; Theme footer
+//! actions are New (new unsaved draft), Save (to `theme_file_path` or Save As)
+//! and Revert (reload from saved `.toml` or registry). Bundled built-in TOML
+//! files are never written.
 
 use std::path::{Path, PathBuf};
 
 use tuxcriba_core::config::DEFAULT_THEME;
-use tuxcriba_core::{AppConfig, Paths, QuoteStyle};
+use tuxcriba_core::{fs_util, AppConfig, Paths, QuoteStyle};
 use tuxcriba_theme::theme::sanitize_name;
-use tuxcriba_theme::{Color, Colors, Theme, ThemeMode, ThemeRegistry};
+use tuxcriba_theme::{Color, Colors, Theme, ThemeRegistry};
 
 use crate::fonts;
 
@@ -21,9 +21,7 @@ pub const FONT_FILTER_INPUT_ID: &str = "settings-font-filter";
 pub const FONT_FAMILY_INPUT_ID: &str = "settings-font-family";
 pub const FONT_SIZE_INPUT_ID: &str = "settings-font-size";
 pub const FIRST_LINE_INDENT_INPUT_ID: &str = "settings-first-line-indent";
-pub const AUTOSAVE_INPUT_ID: &str = "settings-autosave-seconds";
-pub const BACKUP_RETENTION_INPUT_ID: &str = "settings-backup-retention";
-pub const RECENT_LIMIT_INPUT_ID: &str = "settings-recent-limit";
+pub const TAB_SIZE_INPUT_ID: &str = "settings-tab-size";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -36,12 +34,6 @@ pub enum SettingsTab {
 pub enum ThemeSubTab {
     Colors,
     Layout,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontTarget {
-    Prose,
-    Ui,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,47 +268,6 @@ impl IndentPreset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GeneralNumberField {
-    AutosaveSeconds,
-    BackupRetention,
-    RecentFilesLimit,
-}
-
-impl GeneralNumberField {
-    pub fn label(self) -> &'static str {
-        match self {
-            GeneralNumberField::AutosaveSeconds => "Autosave interval (seconds, 1â€“3600)",
-            GeneralNumberField::BackupRetention => "Backups kept per project (1â€“10000)",
-            GeneralNumberField::RecentFilesLimit => "Recent files list limit (1â€“5000)",
-        }
-    }
-
-    pub fn hint(self) -> &'static str {
-        match self {
-            GeneralNumberField::AutosaveSeconds => {
-                "Autosave interval must be a whole number of seconds between 1 and 3600"
-            }
-            GeneralNumberField::BackupRetention => {
-                "Backup retention must be a whole number between 1 and 10000"
-            }
-            GeneralNumberField::RecentFilesLimit => {
-                "Recent files limit must be a whole number between 1 and 5000"
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigApply {
-    Invalid,
-    Unchanged,
-    Saved {
-        restart_autosave: bool,
-        trim_recent: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WritingToggle {
     Quotes,
     Dashes,
@@ -458,18 +409,17 @@ pub struct SettingsUiState {
     pub registry: ThemeRegistry,
     pub draft: Theme,
     pub active_theme_name: String,
+    /// Path of the `.toml` file backing `draft`, or `None` for a never-saved
+    /// draft or a pure built-in theme. `None` makes Save open a Save As dialog.
+    pub theme_file_path: Option<PathBuf>,
     pub hex_buffers: [String; 17],
     pub name_buffer: String,
     pub font_size_buffer: String,
     pub indent_buffer: String,
-    pub font_target: FontTarget,
     pub font_filter: String,
     pub prose_family_buffer: String,
-    pub ui_family_buffer: String,
     pub font_catalog: Vec<String>,
-    pub autosave_buffer: String,
-    pub backup_buffer: String,
-    pub recent_buffer: String,
+    pub tab_width_buffer: String,
     pub config_hint: Option<String>,
     pub status: Option<String>,
 }
@@ -485,18 +435,15 @@ impl SettingsUiState {
             registry,
             draft: theme.clone(),
             active_theme_name: theme.name.clone(),
+            theme_file_path: user_theme_file_for(&theme.name, &paths.themes_dir()),
             hex_buffers: Default::default(),
             name_buffer: String::new(),
             font_size_buffer: String::new(),
             indent_buffer: String::new(),
-            font_target: FontTarget::Prose,
             font_filter: String::new(),
             prose_family_buffer: String::new(),
-            ui_family_buffer: String::new(),
             font_catalog: Vec::new(),
-            autosave_buffer: String::new(),
-            backup_buffer: String::new(),
-            recent_buffer: String::new(),
+            tab_width_buffer: String::new(),
             config_hint: None,
             status: None,
         };
@@ -510,6 +457,7 @@ impl SettingsUiState {
             .unwrap_or_else(|_| ThemeRegistry::builtin());
         self.draft = theme.clone();
         self.active_theme_name = self.draft.name.clone();
+        self.theme_file_path = user_theme_file_for(&self.draft.name, &paths.themes_dir());
         self.sync_theme_buffers();
         self.sync_config_buffers(config);
         self.status = None;
@@ -528,7 +476,7 @@ impl SettingsUiState {
         match self.tab {
             SettingsTab::Theme => THEME_NAME_INPUT_ID,
             SettingsTab::Fonts => FONT_FILTER_INPUT_ID,
-            SettingsTab::General => AUTOSAVE_INPUT_ID,
+            SettingsTab::General => TAB_SIZE_INPUT_ID,
         }
     }
 
@@ -549,13 +497,10 @@ impl SettingsUiState {
         self.font_size_buffer = format_font_size(self.draft.typography.font_size);
         self.indent_buffer = indent_to_buffer(&self.draft.typography.first_line_indent);
         self.prose_family_buffer = self.draft.typography.font_family.clone();
-        self.ui_family_buffer = self.draft.typography.ui_font_family.clone();
     }
 
     pub fn sync_config_buffers(&mut self, config: &AppConfig) {
-        self.autosave_buffer = config.autosave_seconds.to_string();
-        self.backup_buffer = config.backup_retention.to_string();
-        self.recent_buffer = config.recent_files_limit.to_string();
+        self.tab_width_buffer = config.tab_width.to_string();
         self.config_hint = None;
     }
 
@@ -585,6 +530,7 @@ impl SettingsUiState {
         };
         self.draft = selected;
         self.active_theme_name = self.draft.name.clone();
+        self.theme_file_path = user_theme_file_for(&self.draft.name, &paths.themes_dir());
         self.sync_theme_buffers();
         self.apply_draft(theme);
         config.theme = self.draft.name.clone();
@@ -613,15 +559,10 @@ impl SettingsUiState {
             self.status = None;
         } else {
             self.status = Some(format!(
-                "Invalid color \"{}\" â€” use #RGB or #RRGGBB",
+                "Invalid color \"{}\" - use #RGB or #RRGGBB",
                 self.hex_buffers[key.index()]
             ));
         }
-    }
-
-    pub fn set_mode(&mut self, mode: ThemeMode, theme: &mut Theme) {
-        self.draft.mode = mode;
-        self.apply_draft(theme);
     }
 
     pub fn set_name_input(&mut self, value: String) {
@@ -726,96 +667,104 @@ impl SettingsUiState {
         self.apply_draft(theme);
     }
 
-    fn persist_user_theme(
-        &mut self,
-        paths: &Paths,
-        theme: &mut Theme,
-        config: &mut AppConfig,
-    ) -> Result<PathBuf, String> {
-        if let Err(e) = self.draft.validate() {
-            return Err(format!("Invalid theme: {e}"));
-        }
-        let path = self
-            .draft
-            .save_to(&paths.themes_dir())
-            .map_err(|e| format!("Could not save theme: {e}"))?;
-        self.active_theme_name = self.draft.name.clone();
-        self.name_buffer = self.draft.name.clone();
-        self.refresh_registry(paths);
-        self.apply_draft(theme);
-        config.theme = self.draft.name.clone();
-        config
-            .save(&paths.config_file())
-            .map_err(|e| format!("Theme saved, but config could not be updated: {e}"))?;
-        self.sync_theme_buffers();
-        Ok(path)
-    }
-
-    pub fn save_theme(
-        &mut self,
-        paths: &Paths,
-        theme: &mut Theme,
-        config: &mut AppConfig,
-    ) -> Result<(), String> {
+    /// Validate `name_buffer` without touching any files. Used by Save before
+    /// deciding between direct save and the Save As dialog.
+    pub fn validated_theme_name(&self) -> Result<String, String> {
         let name = self.name_buffer.trim();
-        if name.is_empty() {
-            let msg = "Theme name cannot be empty".to_string();
-            self.status = Some(msg.clone());
-            return Err(msg);
-        }
-        if name.chars().count() > 64 {
-            let msg = "Theme name must be 1â€“64 characters".to_string();
-            self.status = Some(msg.clone());
-            return Err(msg);
-        }
-        self.draft.name = name.to_string();
-        let result = self.persist_user_theme(paths, theme, config);
-        match result {
-            Ok(path) => {
-                self.status = Some(format!(
-                    "Saved \"{}\" to {}",
-                    self.draft.name,
-                    path.display()
-                ));
-                Ok(())
-            }
-            Err(msg) => {
-                self.status = Some(msg.clone());
-                Err(msg)
-            }
+        if name.is_empty() || name.chars().count() > 64 {
+            Err("Theme name must be 1-64 characters".to_string())
+        } else {
+            Ok(name.to_string())
         }
     }
 
-    pub fn save_theme_as(
+    /// Persist the current draft to an explicit `.toml` path (atomically).
+    /// Bundled built-in TOML files inside the installation directory are never
+    /// targets unless the caller explicitly picks that path in Save As.
+    pub fn save_theme_to(
         &mut self,
-        paths: &Paths,
+        path: &Path,
         theme: &mut Theme,
         config: &mut AppConfig,
+        paths: &Paths,
     ) -> Result<(), String> {
-        let base = self.name_buffer.trim();
-        let base = if base.is_empty() {
-            self.active_theme_name.as_str()
-        } else {
-            base
+        let name = self.validated_theme_name()?;
+        let previous_draft_name = self.draft.name.clone();
+        self.draft.name = name;
+        if let Err(e) = self.draft.validate() {
+            self.draft.name = previous_draft_name;
+            let msg = format!("Invalid theme: {e}");
+            self.status = Some(msg.clone());
+            return Err(msg);
+        }
+        if path.is_dir() {
+            self.draft.name = previous_draft_name;
+            let msg = format!("Cannot save theme: {} is a folder", path.display());
+            self.status = Some(msg.clone());
+            return Err(msg);
+        }
+        let result = (|| -> Result<(), String> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Could not create directory {}: {e}", parent.display()))?;
+            }
+            let text = self
+                .draft
+                .to_toml()
+                .map_err(|e| format!("Could not serialize theme: {e}"))?;
+            fs_util::atomic_write(path, text.as_bytes())
+                .map_err(|e| format!("Could not save theme: {e}"))
+        })();
+        if let Err(msg) = result {
+            self.draft.name = previous_draft_name;
+            self.status = Some(msg.clone());
+            return Err(msg);
+        }
+
+        self.theme_file_path = Some(path.to_path_buf());
+        self.active_theme_name = self.draft.name.clone();
+        self.refresh_registry(paths);
+        self.sync_theme_buffers();
+        self.apply_draft(theme);
+        self.config_hint = None;
+        self.status = Some(format!(
+            "Saved \"{}\" to {}",
+            self.draft.name,
+            path.display()
+        ));
+
+        if self.registry.get(&self.draft.name).is_some() {
+            config.theme = self.draft.name.clone();
+            if let Err(e) = config.save(&paths.config_file()) {
+                let warn = format!("Theme saved, but config.toml could not be updated: {e}");
+                self.status = Some(warn.clone());
+                return Err(warn);
+            }
+        }
+        Ok(())
+    }
+
+    /// Start a fresh never-saved theme draft (based on the current draft's
+    /// colors/typography, with a non-colliding name). `theme_file_path` becomes
+    /// `None` so the next Save opens Save As in `themes/`.
+    pub fn new_theme_draft(&mut self, theme: &mut Theme, paths: &Paths) -> String {
+        let base = {
+            let typed = self.name_buffer.trim();
+            if typed.is_empty() {
+                self.draft.name.as_str()
+            } else {
+                typed
+            }
         };
         let new_name = unique_copy_name(base, &self.registry, &paths.themes_dir());
         self.draft.name = new_name.clone();
-        self.name_buffer = new_name;
-        let result = self.persist_user_theme(paths, theme, config);
-        match result {
-            Ok(path) => {
-                self.status = Some(format!(
-                    "Saved copy \"{}\" to {}",
-                    self.draft.name,
-                    path.display()
-                ));
-                Ok(())
-            }
-            Err(msg) => {
-                self.status = Some(msg.clone());
-                Err(msg)
-            }
-        }
+        self.name_buffer = new_name.clone();
+        self.theme_file_path = None;
+        self.status = Some(format!(
+            "New theme draft \"{new_name}\" - press Save to choose where to save it"
+        ));
+        self.apply_draft(theme);
+        new_name
     }
 
     pub fn revert_theme(
@@ -825,6 +774,40 @@ impl SettingsUiState {
         config: &mut AppConfig,
     ) -> Result<(), String> {
         self.refresh_registry(paths);
+        // When we know the backing `.toml` file and it still exists, reload it
+        // directly so themes saved outside `themes/` also revert correctly.
+        if let Some(path) = self.theme_file_path.clone().filter(|p| p.is_file()) {
+            let loaded = std::fs::read_to_string(&path)
+                .map_err(|e| format!("Could not read {}: {e}", path.display()))
+                .and_then(|text| {
+                    Theme::from_toml(&text).map_err(|e| format!("Could not parse theme: {e}"))
+                });
+            match loaded {
+                Ok(saved) => {
+                    self.draft = saved;
+                    self.active_theme_name = self.draft.name.clone();
+                    self.sync_theme_buffers();
+                    self.apply_draft(theme);
+                    self.config_hint = None;
+                    if self.registry.get(&self.draft.name).is_some()
+                        && config.theme != self.draft.name
+                    {
+                        config.theme = self.draft.name.clone();
+                        config.save(&paths.config_file()).map_err(|e| {
+                            format!("Reverted preview, but config could not be saved: {e}")
+                        })?;
+                    }
+                    self.status = Some(format!("Reverted to saved \"{}\"", self.draft.name));
+                    return Ok(());
+                }
+                Err(msg) => {
+                    self.status = Some(msg.clone());
+                    return Err(msg);
+                }
+            }
+        }
+
+        self.theme_file_path = None;
         let resolved = self
             .registry
             .get(&self.active_theme_name)
@@ -833,9 +816,11 @@ impl SettingsUiState {
             .clone();
         self.draft = resolved;
         self.active_theme_name = self.draft.name.clone();
+        self.theme_file_path = user_theme_file_for(&self.draft.name, &paths.themes_dir());
         self.sync_theme_buffers();
         self.apply_draft(theme);
-        if config.theme != self.draft.name {
+        self.config_hint = None;
+        if self.registry.get(&self.draft.name).is_some() && config.theme != self.draft.name {
             config.theme = self.draft.name.clone();
             if let Err(e) = config.save(&paths.config_file()) {
                 let msg = format!("Reverted preview, but config could not be saved: {e}");
@@ -847,84 +832,14 @@ impl SettingsUiState {
         Ok(())
     }
 
-    pub fn delete_theme(
-        &mut self,
-        paths: &Paths,
-        theme: &mut Theme,
-        config: &mut AppConfig,
-    ) -> Result<(), String> {
-        let Some(file_path) = user_theme_file_for(&self.active_theme_name, &paths.themes_dir())
-        else {
-            let msg =
-                "Built-in themes cannot be deleted; use \"Save a copy\" to make an editable copy"
-                    .to_string();
-            self.status = Some(msg.clone());
-            return Err(msg);
-        };
-        if let Err(e) = std::fs::remove_file(&file_path) {
-            let msg = format!("Could not delete {}: {e}", file_path.display());
-            self.status = Some(msg.clone());
-            return Err(msg);
-        }
-        self.refresh_registry(paths);
-        // If the deleted file overrode a built-in of the same name, keep using
-        // that built-in; otherwise fall back to the default theme.
-        let next = if self.registry.get(&self.active_theme_name).is_some() {
-            self.registry
-                .get(&self.active_theme_name)
-                .cloned()
-                .unwrap_or_else(Theme::default)
-        } else {
-            self.registry.get_or_default(DEFAULT_THEME).clone()
-        };
-        self.draft = next;
-        self.active_theme_name = self.draft.name.clone();
-        self.sync_theme_buffers();
-        self.apply_draft(theme);
-        config.theme = self.draft.name.clone();
-        if let Err(e) = config.save(&paths.config_file()) {
-            let msg = format!("Theme deleted, but config could not be updated: {e}");
-            self.status = Some(msg.clone());
-            return Err(msg);
-        }
-        self.status = Some(format!(
-            "Deleted user theme file {}; active theme is now \"{}\"",
-            file_path.display(),
-            self.draft.name
-        ));
-        Ok(())
-    }
-
-    // ---- Fonts tab ----
-
-    pub fn set_font_target(&mut self, target: FontTarget) {
-        self.font_target = target;
-    }
-
-    pub fn family_buffer(&self, target: FontTarget) -> &str {
-        match target {
-            FontTarget::Prose => &self.prose_family_buffer,
-            FontTarget::Ui => &self.ui_family_buffer,
-        }
-    }
-
-    fn set_target_family_draft(&mut self, target: FontTarget, family: &str, theme: &mut Theme) {
-        match target {
-            FontTarget::Prose => self.draft.typography.font_family = family.to_string(),
-            FontTarget::Ui => self.draft.typography.ui_font_family = family.to_string(),
-        }
-        self.apply_draft(theme);
-    }
+    // ---- Fonts tab (prose font family only) ----
 
     pub fn set_font_family_input(&mut self, value: String, theme: &mut Theme) {
-        let target = self.font_target;
         let trimmed = value.trim().to_string();
-        match target {
-            FontTarget::Prose => self.prose_family_buffer = value,
-            FontTarget::Ui => self.ui_family_buffer = value,
-        }
+        self.prose_family_buffer = value;
         if !trimmed.is_empty() {
-            self.set_target_family_draft(target, &trimmed, theme);
+            self.draft.typography.font_family = trimmed;
+            self.apply_draft(theme);
         }
     }
 
@@ -933,77 +848,41 @@ impl SettingsUiState {
         if trimmed.is_empty() {
             return;
         }
-        let target = self.font_target;
-        match target {
-            FontTarget::Prose => self.prose_family_buffer = trimmed.to_string(),
-            FontTarget::Ui => self.ui_family_buffer = trimmed.to_string(),
-        }
-        self.set_target_family_draft(target, trimmed, theme);
+        self.prose_family_buffer = trimmed.to_string();
+        self.draft.typography.font_family = trimmed.to_string();
+        self.apply_draft(theme);
     }
 
     // ---- General tab ----
 
-    pub fn set_general_number(
-        &mut self,
-        field: GeneralNumberField,
-        value: String,
-        config: &mut AppConfig,
-        paths: &Paths,
-    ) -> ConfigApply {
-        match field {
-            GeneralNumberField::AutosaveSeconds => self.autosave_buffer = value,
-            GeneralNumberField::BackupRetention => self.backup_buffer = value,
-            GeneralNumberField::RecentFilesLimit => self.recent_buffer = value,
+    pub fn set_tab_insert_spaces(&mut self, spaces: bool, config: &mut AppConfig, paths: &Paths) {
+        let old = config.tab_insert_spaces;
+        config.tab_insert_spaces = spaces;
+        if let Err(e) = config.save(&paths.config_file()) {
+            config.tab_insert_spaces = old;
+            self.config_hint = Some(format!("Could not save config.toml: {e}"));
+        } else {
+            self.config_hint = None;
+            self.status = Some("Tab settings saved".into());
         }
+    }
 
-        let parsed: Option<u64> = match field {
-            GeneralNumberField::AutosaveSeconds => self.autosave_buffer.trim().parse().ok(),
-            GeneralNumberField::BackupRetention => self.backup_buffer.trim().parse().ok(),
-            GeneralNumberField::RecentFilesLimit => self.recent_buffer.trim().parse().ok(),
-        };
-        let valid = match (field, parsed) {
-            (GeneralNumberField::AutosaveSeconds, Some(v)) => (1..=3600).contains(&v),
-            (GeneralNumberField::BackupRetention, Some(v)) => (1..=10_000).contains(&v),
-            (GeneralNumberField::RecentFilesLimit, Some(v)) => (1..=5000).contains(&v),
-            _ => false,
-        };
-        let Some(parsed) = parsed.filter(|_| valid) else {
-            self.config_hint = Some(field.hint().into());
-            return ConfigApply::Invalid;
-        };
-
-        let unchanged = match field {
-            GeneralNumberField::AutosaveSeconds => config.autosave_seconds == parsed,
-            GeneralNumberField::BackupRetention => {
-                u64::try_from(config.backup_retention).ok() == Some(parsed)
-            }
-            GeneralNumberField::RecentFilesLimit => {
-                u64::try_from(config.recent_files_limit).ok() == Some(parsed)
-            }
+    pub fn set_tab_width_input(&mut self, value: String, config: &mut AppConfig, paths: &Paths) {
+        self.tab_width_buffer = value;
+        let parsed = self.tab_width_buffer.trim().parse::<usize>().ok();
+        let Some(parsed) = parsed.filter(|v| (1..=16).contains(v)) else {
+            self.config_hint = Some("Tab size must be a whole number between 1 and 16".into());
+            return;
         };
         self.config_hint = None;
-        if unchanged {
-            return ConfigApply::Unchanged;
+        if config.tab_width == parsed {
+            return;
         }
-
-        let old = config.clone();
-        match field {
-            GeneralNumberField::AutosaveSeconds => config.autosave_seconds = parsed,
-            GeneralNumberField::BackupRetention => config.backup_retention = parsed as usize,
-            GeneralNumberField::RecentFilesLimit => config.recent_files_limit = parsed as usize,
-        }
+        let old = config.tab_width;
+        config.tab_width = parsed;
         if let Err(e) = config.save(&paths.config_file()) {
-            *config = old;
+            config.tab_width = old;
             self.config_hint = Some(format!("Could not save config.toml: {e}"));
-            return ConfigApply::Invalid;
-        }
-
-        ConfigApply::Saved {
-            restart_autosave: matches!(
-                field,
-                GeneralNumberField::AutosaveSeconds | GeneralNumberField::BackupRetention
-            ),
-            trim_recent: matches!(field, GeneralNumberField::RecentFilesLimit),
         }
     }
 
@@ -1173,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn save_creates_user_override_and_preserves_builtin_defaults() {
+    fn save_theme_to_creates_override_and_saves_custom_paths() {
         let (root, paths) = temp_paths("override");
         let builtin_paper = ThemeRegistry::builtin().get_or_default("Paper").clone();
         let mut theme = builtin_paper.clone();
@@ -1186,13 +1065,18 @@ mod tests {
         let mut settings = SettingsUiState::new(&theme, &config, &paths);
         settings.open_settings(&theme, &config, &paths);
         assert!(settings.registry.get("Paper").is_some());
+        assert!(settings.theme_file_path.is_none());
 
         settings.set_color_input(ColorKey::EditorBackground, "#102030".into(), &mut theme);
+        let override_path = paths.themes_dir().join("Paper.toml");
         settings
-            .save_theme(&paths, &mut theme, &mut config)
+            .save_theme_to(&override_path, &mut theme, &mut config, &paths)
             .unwrap();
 
-        let override_path = paths.themes_dir().join("Paper.toml");
+        assert_eq!(
+            settings.theme_file_path.as_deref(),
+            Some(override_path.as_path())
+        );
         assert!(override_path.is_file());
         assert_eq!(config.theme, "Paper");
         assert_eq!(
@@ -1217,23 +1101,35 @@ mod tests {
             "in-memory built-in theme must remain unchanged"
         );
 
-        // Saving under a new name creates a separate user theme file.
+        // Saving an explicit path outside themes/ writes there, tracks path and reverts from it.
         settings.set_name_input("My Novel Light".into());
+        let external_path = root.join("custom").join("External.toml");
         settings
-            .save_theme(&paths, &mut theme, &mut config)
+            .save_theme_to(&external_path, &mut theme, &mut config, &paths)
             .unwrap();
         assert_eq!(settings.draft.name, "My Novel Light");
-        assert!(paths.themes_dir().join("My Novel Light.toml").is_file());
-        assert!(ThemeRegistry::with_user_dir(&paths.themes_dir())
-            .unwrap()
-            .get("My Novel Light")
-            .is_some());
+        assert_eq!(
+            settings.theme_file_path.as_deref(),
+            Some(external_path.as_path())
+        );
+        assert!(external_path.is_file());
+        assert!(!paths.themes_dir().join("My Novel Light.toml").exists());
+
+        settings.set_color_input(ColorKey::EditorBackground, "#abcdef".into(), &mut theme);
+        settings
+            .revert_theme(&paths, &mut theme, &mut config)
+            .unwrap();
+        assert_eq!(
+            theme.colors.editor_background,
+            Color::rgb(0x10, 0x20, 0x30),
+            "revert reloads from theme_file_path outside themes/"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn save_as_copy_never_overwrites_and_revert_discards_unsaved_edits() {
+    fn new_theme_draft_and_revert_flows_never_overwrite_unselected_files() {
         let (root, paths) = temp_paths("copy-revert");
         let mut theme = ThemeRegistry::builtin().get_or_default("Paper").clone();
         let mut config = AppConfig::default();
@@ -1245,61 +1141,86 @@ mod tests {
         let saved_bg = theme.colors.editor_background;
         settings.set_color_input(ColorKey::EditorBackground, "#ff0000".into(), &mut theme);
         settings.set_slider(ThemeSlider::FontSize, 30.0, &mut theme);
-        assert_eq!(theme.typography.font_size, 30.0);
 
-        settings
-            .save_theme_as(&paths, &mut theme, &mut config)
-            .unwrap();
+        // New creates an unsaved draft based on the current look; Save is a fresh .toml.
+        let name = settings.new_theme_draft(&mut theme, &paths);
+        assert_eq!(name, "Paper Copy");
+        assert_eq!(settings.theme_file_path, None);
         assert_eq!(settings.draft.name, "Paper Copy");
-        assert_eq!(config.theme, "Paper Copy");
-        assert!(paths.themes_dir().join("Paper Copy.toml").is_file());
-        assert!(!paths.themes_dir().join("Paper.toml").exists());
-        let first_copy_text =
-            std::fs::read_to_string(paths.themes_dir().join("Paper Copy.toml")).unwrap();
+        assert_eq!(theme.typography.font_size, 30.0);
+        assert_eq!(theme.colors.editor_background, Color::rgb(0xff, 0, 0));
+        assert!(!paths.themes_dir().join("Paper Copy.toml").exists());
 
-        // A second Save a copy makes a distinct non-overwriting file.
-        settings.set_color_input(ColorKey::EditorBackground, "#00ff00".into(), &mut theme);
+        let copy_path = paths.themes_dir().join("Paper Copy.toml");
         settings
-            .save_theme_as(&paths, &mut theme, &mut config)
+            .save_theme_to(&copy_path, &mut theme, &mut config, &paths)
             .unwrap();
-        assert_ne!(settings.draft.name, "Paper Copy");
+        assert_eq!(config.theme, "Paper Copy");
+        assert!(copy_path.is_file());
+        assert!(!paths.themes_dir().join("Paper.toml").exists());
+        let first_copy_text = std::fs::read_to_string(&copy_path).unwrap();
+
+        // Another New draft gets a fresh distinct name and never touches the old file.
+        settings.set_color_input(ColorKey::EditorBackground, "#00ff00".into(), &mut theme);
+        let next_name = settings.new_theme_draft(&mut theme, &paths);
+        assert_ne!(next_name, "Paper Copy");
+        assert_eq!(settings.theme_file_path, None);
         assert_eq!(
-            std::fs::read_to_string(paths.themes_dir().join("Paper Copy.toml")).unwrap(),
-            first_copy_text
+            std::fs::read_to_string(&copy_path).unwrap(),
+            first_copy_text,
+            "a new draft must never touch a previously saved theme file"
         );
 
-        // Revert drops unsaved draft edits back to the saved copy on disk.
-        settings.set_color_input(ColorKey::EditorBackground, "#0000ff".into(), &mut theme);
+        // Revert on a never-saved new draft returns to the last saved/registry theme.
         settings
             .revert_theme(&paths, &mut theme, &mut config)
             .unwrap();
         assert_eq!(theme, settings.draft);
-        assert_ne!(theme.colors.editor_background, Color::rgb(0, 0, 255));
-        assert_eq!(
-            theme.colors.editor_background,
-            settings
-                .registry
-                .get(&settings.active_theme_name)
-                .unwrap()
-                .colors
-                .editor_background
-        );
 
-        // Selecting another theme updates config and draft buffers together.
+        // Revert on the pathed saved copy restores its saved bytes.
         settings
             .select_theme("Sepia", &mut theme, &mut config, &paths)
             .unwrap();
         assert_eq!(theme.name, "Sepia");
         assert_eq!(config.theme, "Sepia");
         assert_eq!(settings.name_buffer, "Sepia");
+        assert_eq!(settings.theme_file_path, None);
         assert_eq!(
-            saved_bg,
-            settings
-                .registry
-                .get("Paper")
+            theme.colors.editor_background,
+            ThemeRegistry::builtin()
+                .get("Sepia")
                 .unwrap()
                 .colors
                 .editor_background
+        );
+        assert_ne!(saved_bg, theme.colors.editor_background);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_theme_to_rejects_invalid_names_without_writing() {
+        let (root, paths) = temp_paths("invalid-theme-name");
+        let mut theme = Theme::default();
+        let mut config = AppConfig::default();
+        let mut settings = SettingsUiState::new(&theme, &config, &paths);
+
+        for bad in ["", "   ", &"x".repeat(65)] {
+            settings.set_name_input(bad.to_string());
+            assert!(settings
+                .save_theme_to(
+                    &paths.themes_dir().join("ShouldNotExist.toml"),
+                    &mut theme,
+                    &mut config,
+                    &paths,
+                )
+                .is_err());
+        }
+        assert!(!paths.themes_dir().join("ShouldNotExist.toml").exists());
+        assert_eq!(
+            std::fs::read_dir(paths.themes_dir()).unwrap().count(),
+            0,
+            "failed validation writes no theme files"
         );
 
         let _ = std::fs::remove_dir_all(root);
@@ -1327,153 +1248,48 @@ mod tests {
     }
 
     #[test]
-    fn delete_removes_user_theme_and_handles_builtins_safely() {
-        let (root, paths) = temp_paths("delete");
-        let mut theme = ThemeRegistry::builtin().get_or_default("Ink").clone();
-        let mut config = AppConfig::default();
-        let mut settings = SettingsUiState::new(&theme, &config, &paths);
-        settings.open_settings(&theme, &config, &paths);
-
-        // Pure built-in cannot be deleted.
-        assert!(settings
-            .delete_theme(&paths, &mut theme, &mut config)
-            .is_err());
-        assert_eq!(theme.name, "Ink");
-        assert_eq!(
-            std::fs::read_dir(paths.themes_dir()).unwrap().count(),
-            0,
-            "deleting a built-in must not write or delete anything"
-        );
-
-        // Create a custom theme and delete it -> falls back to Ink.
-        settings.set_name_input("Scratch Theme".into());
-        settings
-            .save_theme(&paths, &mut theme, &mut config)
-            .unwrap();
-        assert_eq!(theme.name, "Scratch Theme");
-        assert!(settings
-            .delete_theme(&paths, &mut theme, &mut config)
-            .is_ok());
-        assert_eq!(theme.name, DEFAULT_THEME);
-        assert_eq!(config.theme, DEFAULT_THEME);
-        assert_eq!(
-            AppConfig::load(&paths.config_file()).unwrap().theme,
-            DEFAULT_THEME
-        );
-        assert!(!paths.themes_dir().join("Scratch Theme.toml").exists());
-
-        // Override of a built-in: deleting the user file falls back to the built-in.
-        settings
-            .select_theme("Sepia", &mut theme, &mut config, &paths)
-            .unwrap();
-        settings.set_color_input(ColorKey::EditorBackground, "#010203".into(), &mut theme);
-        settings
-            .save_theme(&paths, &mut theme, &mut config)
-            .unwrap();
-        assert_eq!(theme.colors.editor_background, Color::rgb(0x01, 0x02, 0x03));
-        settings
-            .delete_theme(&paths, &mut theme, &mut config)
-            .unwrap();
-        assert!(!paths.themes_dir().join("Sepia.toml").exists());
-        assert_eq!(
-            theme,
-            ThemeRegistry::builtin().get_or_default("Sepia").clone(),
-            "deleting a built-in override restores the built-in theme"
-        );
-        assert_eq!(config.theme, "Sepia");
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn general_numbers_validate_and_persist_without_touching_other_config() {
-        let (root, paths) = temp_paths("general-num");
+    fn tab_settings_validate_and_persist_without_touching_other_config() {
+        let (root, paths) = temp_paths("tab-settings");
         let mut config = AppConfig {
             focus_mode_by_default: true,
+            autosave_seconds: 12,
+            backup_retention: 7,
+            recent_files_limit: 20,
             ..Default::default()
         };
         config.save(&paths.config_file()).unwrap();
         let theme = Theme::default();
         let mut settings = SettingsUiState::new(&theme, &config, &paths);
         settings.open_settings(&theme, &config, &paths);
+        settings.select_tab(SettingsTab::General, &paths);
+        assert_eq!(settings.initial_input_id(), TAB_SIZE_INPUT_ID);
+        assert_eq!(settings.tab_width_buffer, "4");
 
-        assert_eq!(
-            settings.set_general_number(
-                GeneralNumberField::AutosaveSeconds,
-                "0".into(),
-                &mut config,
-                &paths,
-            ),
-            ConfigApply::Invalid
-        );
-        assert_eq!(
-            settings.set_general_number(
-                GeneralNumberField::AutosaveSeconds,
-                "abc".into(),
-                &mut config,
-                &paths,
-            ),
-            ConfigApply::Invalid
-        );
-        assert_eq!(config.autosave_seconds, 5);
-        assert_eq!(
-            AppConfig::load(&paths.config_file())
-                .unwrap()
-                .autosave_seconds,
-            5
-        );
-        assert!(settings.config_hint.is_some());
+        for invalid in ["", "0", "17", "abc", "-3", "99999"] {
+            settings.set_tab_width_input(invalid.into(), &mut config, &paths);
+            assert_eq!(config.tab_width, 4);
+            assert_eq!(settings.tab_width_buffer, invalid);
+            assert!(settings.config_hint.is_some());
+            assert_eq!(AppConfig::load(&paths.config_file()).unwrap().tab_width, 4);
+        }
 
-        assert_eq!(
-            settings.set_general_number(
-                GeneralNumberField::AutosaveSeconds,
-                "12".into(),
-                &mut config,
-                &paths,
-            ),
-            ConfigApply::Saved {
-                restart_autosave: true,
-                trim_recent: false,
-            }
-        );
-        assert_eq!(
-            settings.set_general_number(
-                GeneralNumberField::AutosaveSeconds,
-                "12".into(),
-                &mut config,
-                &paths,
-            ),
-            ConfigApply::Unchanged
-        );
-        assert_eq!(
-            settings.set_general_number(
-                GeneralNumberField::BackupRetention,
-                "40".into(),
-                &mut config,
-                &paths,
-            ),
-            ConfigApply::Saved {
-                restart_autosave: true,
-                trim_recent: false,
-            }
-        );
-        assert_eq!(
-            settings.set_general_number(
-                GeneralNumberField::RecentFilesLimit,
-                "15".into(),
-                &mut config,
-                &paths,
-            ),
-            ConfigApply::Saved {
-                restart_autosave: false,
-                trim_recent: true,
-            }
-        );
+        settings.set_tab_width_input(" 2 ".into(), &mut config, &paths);
+        assert_eq!(config.tab_width, 2);
+        assert!(settings.config_hint.is_none());
+        assert_eq!(config.tab_unit(), "\t");
+
+        settings.set_tab_insert_spaces(true, &mut config, &paths);
+        assert!(config.tab_insert_spaces);
+        assert_eq!(config.tab_unit(), "  ");
+        settings.set_tab_insert_spaces(false, &mut config, &paths);
+        assert_eq!(config.tab_unit(), "\t");
 
         let on_disk = AppConfig::load(&paths.config_file()).unwrap();
+        assert_eq!(on_disk.tab_width, 2);
+        assert!(!on_disk.tab_insert_spaces);
         assert_eq!(on_disk.autosave_seconds, 12);
-        assert_eq!(on_disk.backup_retention, 40);
-        assert_eq!(on_disk.recent_files_limit, 15);
+        assert_eq!(on_disk.backup_retention, 7);
+        assert_eq!(on_disk.recent_files_limit, 20);
         assert!(on_disk.focus_mode_by_default);
         assert_eq!(on_disk.writing, config.writing);
 
@@ -1493,6 +1309,7 @@ mod tests {
         let mut config = AppConfig::default();
         config.save(&paths.config_file()).unwrap();
         let mut theme = Theme::default();
+        let ui_family_before = theme.typography.ui_font_family.clone();
         let mut settings = SettingsUiState::new(&theme, &config, &paths);
 
         settings.set_writing_toggle(WritingToggle::Dashes, false, &mut config, &paths);
@@ -1502,13 +1319,14 @@ mod tests {
         assert_eq!(loaded.writing.quote_style, QuoteStyle::Spanish);
         assert!(loaded.writing.smart_quotes);
 
-        settings.set_font_target(FontTarget::Ui);
         settings.set_font_family_input("Georgia".into(), &mut theme);
-        assert_eq!(theme.typography.ui_font_family, "Georgia");
-        assert_eq!(theme.typography.font_family, "serif");
+        assert_eq!(theme.typography.font_family, "Georgia");
+        assert_eq!(theme.typography.ui_font_family, ui_family_before);
+        assert_eq!(settings.prose_family_buffer, "Georgia");
         settings.pick_font_family("monospace", &mut theme);
-        assert_eq!(theme.typography.ui_font_family, "monospace");
-        assert_eq!(settings.ui_family_buffer, "monospace");
+        assert_eq!(theme.typography.font_family, "monospace");
+        assert_eq!(theme.typography.ui_font_family, ui_family_before);
+        assert_eq!(settings.prose_family_buffer, "monospace");
 
         settings.set_indent_preset(IndentPreset::Tab, &mut theme);
         assert_eq!(theme.typography.first_line_indent, "\t");
