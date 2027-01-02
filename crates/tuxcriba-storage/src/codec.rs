@@ -128,6 +128,7 @@ fn into_binder(meta: BinderMeta, bodies: &HashMap<String, String>) -> Result<Vec
                         synopsis: d.synopsis,
                         status: d.status,
                         label: d.label,
+                        spans: Vec::new(),
                     }))
                 }
             })

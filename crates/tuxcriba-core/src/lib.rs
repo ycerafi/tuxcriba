@@ -15,7 +15,7 @@ pub use config::AppConfig;
 pub use error::{Error, Result};
 pub use model::{
     count_words, normalize_newlines, now_rfc3339, BinderNode, DocumentNode, FolderNode,
-    PlainTextOptions, Project, ProjectSettings, FORMAT_VERSION,
+    PlainTextOptions, Project, ProjectSettings, TextSpan, FORMAT_VERSION,
 };
 pub use paths::Paths;
 pub use scrivening::{

@@ -406,11 +406,11 @@ after (`after-delete`), and refuse to delete if the pre-delete save fails.
   indentation with configurable tab size/unit, and simplified Settings
   (Theme New/Save/Revert with Save As for new themes, Fonts `Name:` picker,
   General tab size/unit; autosave/backups/recent tuning stays in `config.toml`)
-- **M8 (planned)** — chapters-only binder ("All" root read-only combined chapter
+- **M8 (done)** — chapters-only binder ("All" root read-only combined chapter
   replaces Scrivenings, Inspector drops Status/Label, `.txt` twin/export
   prose-only)
-- **M9 (planned)** — per-selection font family/size rich spans (design spike
-  first)
+- **M9 (in progress, design spike)** - per-selection font family/size rich spans
+  (see docs/m9-rich-spans-spike.md; design spike only, implementation not started)
 - **M10 (planned)** — Metadata modal (Dictionary + Notes tabs)
 - **M11 (planned)** — English/Spanish spellcheck in Settings + right-click add
   to dictionary

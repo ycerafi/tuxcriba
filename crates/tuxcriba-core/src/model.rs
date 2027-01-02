@@ -52,6 +52,18 @@ pub struct FolderNode {
     pub children: Vec<BinderNode>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TextSpan {
+    /// UTF-8 byte start (inclusive).
+    pub start: usize,
+    /// UTF-8 byte end (exclusive).
+    pub end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_pt: Option<u16>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentNode {
     pub id: String,
@@ -61,6 +73,10 @@ pub struct DocumentNode {
     pub synopsis: String,
     pub status: String,
     pub label: String,
+    /// M9 (foundation): per-selection rich spans for font family/size.
+    /// Kept empty for plain chapters; editor rendering support is a later slice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<TextSpan>,
 }
 
 impl FolderNode {
@@ -83,11 +99,69 @@ impl DocumentNode {
             synopsis: String::new(),
             status: "Draft".into(),
             label: String::new(),
+            spans: Vec::new(),
         }
     }
 
     pub fn word_count(&self) -> usize {
         count_words(&self.body)
+    }
+
+    /// Normalize rich-text spans: clamp to valid UTF-8 boundaries within body,
+    /// drop empty/meaningless spans, sort, and merge adjacent compatible spans.
+    pub fn normalize_spans(&mut self) {
+        let len = self.body.len();
+        let mut spans: Vec<TextSpan> = self
+            .spans
+            .drain(..)
+            .filter_map(|mut s| {
+                if s.start > s.end {
+                    std::mem::swap(&mut s.start, &mut s.end);
+                }
+                s.start = s.start.min(len);
+                s.end = s.end.min(len);
+                // clamp to char boundaries
+                while s.start < s.end && !self.body.is_char_boundary(s.start) {
+                    s.start += 1;
+                }
+                while s.end > s.start && !self.body.is_char_boundary(s.end) {
+                    s.end -= 1;
+                }
+                let has_style = s.font_family.as_ref().is_some_and(|v| !v.trim().is_empty())
+                    || s.font_size_pt.is_some();
+                if s.start >= s.end || !has_style {
+                    return None;
+                }
+                if let Some(f) = &mut s.font_family {
+                    let t = f.trim().to_string();
+                    if t.is_empty() {
+                        *f = String::new();
+                    } else {
+                        *f = t;
+                    }
+                }
+                if s.font_family.as_ref().is_some_and(|v| v.is_empty()) {
+                    s.font_family = None;
+                }
+                Some(s)
+            })
+            .collect();
+        spans.sort_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
+        // merge adjacent/overlapping spans with same style
+        let mut merged: Vec<TextSpan> = Vec::new();
+        for s in spans {
+            if let Some(last) = merged.last_mut() {
+                if s.start <= last.end
+                    && s.font_family == last.font_family
+                    && s.font_size_pt == last.font_size_pt
+                {
+                    last.end = last.end.max(s.end);
+                    continue;
+                }
+            }
+            merged.push(s);
+        }
+        self.spans = merged;
     }
 }
 
@@ -408,5 +482,60 @@ mod tests {
     fn count_words_handles_unicode() {
         assert_eq!(count_words("¡Hola, mundo!   —   café y ángel"), 5);
         assert_eq!(count_words("   \n\t  "), 0);
+    }
+
+    #[test]
+    fn document_spans_default_and_normalize() {
+        let mut doc = DocumentNode::new("A", "Hello world");
+        assert!(doc.spans.is_empty());
+        doc.spans = vec![
+            TextSpan {
+                start: 6,
+                end: 11,
+                font_family: Some(" Serif ".into()),
+                font_size_pt: Some(18),
+            },
+            TextSpan {
+                start: 0,
+                end: 5,
+                font_family: Some("Serif".into()),
+                font_size_pt: Some(18),
+            },
+            TextSpan {
+                start: 5,
+                end: 6,
+                font_family: None,
+                font_size_pt: None,
+            },
+            TextSpan {
+                start: 100,
+                end: 200,
+                font_family: Some("X".into()),
+                font_size_pt: Some(12),
+            },
+        ];
+        doc.normalize_spans();
+        // 0..5 and 6..11 have same style but a gap at 5..6 (space) remains unstyled.
+        assert_eq!(doc.spans.len(), 2);
+        assert_eq!(doc.spans[0].start, 0);
+        assert_eq!(doc.spans[0].end, 5);
+        assert_eq!(doc.spans[1].start, 6);
+        assert_eq!(doc.spans[1].end, 11);
+        assert_eq!(doc.spans[0].font_family.as_deref(), Some("Serif"));
+        assert_eq!(doc.spans[0].font_size_pt, Some(18));
+    }
+
+    #[test]
+    fn document_spans_serde_default_missing_field() {
+        let toml = r#"
+id = "1"
+title = "T"
+body = "Hi"
+synopsis = ""
+status = "Draft"
+label = ""
+"#;
+        let doc: DocumentNode = toml::from_str(toml).unwrap();
+        assert!(doc.spans.is_empty());
     }
 }
